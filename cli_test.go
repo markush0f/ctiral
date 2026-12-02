@@ -29,6 +29,9 @@ func TestCLI(t *testing.T) {
 		{name: "refuse unmanaged", args: []string{"stop", "app"}, lookup: id + " /app \n", wantErr: "no es un contenedor gestionado", calls: [][]string{inspect}},
 		{name: "refuse name mismatch", args: []string{"stop", "app"}, lookup: id + " /other true\n", wantErr: "no es un contenedor gestionado", calls: [][]string{inspect}},
 		{name: "propagate Docker error", args: []string{"stop", "app"}, wantErr: dockerErr.Error(), dockerErr: dockerErr, calls: [][]string{inspect}},
+		{name: "reject extra login arg", args: []string{"login", "extra"}, wantErr: "uso: ctiral login"},
+		{name: "reject invalid add repo", args: []string{"add", "not-a-repo"}, wantErr: "repositorio inválido"},
+		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string

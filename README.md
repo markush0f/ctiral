@@ -20,19 +20,33 @@ Para compilar el CLI, ejecuta `go build -o ctiral .` y usa `./ctiral` en lugar d
 
 Los comandos manuales no abren un servidor ni piden credenciales propias. Usan los permisos Docker de tu terminal.
 
-## Webhook de GitHub
+## Integración automática con GitHub (estilo Vercel)
 
-`git push` a `main` → webhook firmado de GitHub → Ctiral verifica la firma y muestra el push en consola.
+Inicias sesión con GitHub una vez, añades tus repositorios con su URL y `ctiral` crea los webhooks automáticamente por API. Al hacer `git push` a `main`, `ctiral serve` verifica la firma y muestra el aviso en consola.
 
-1. Genera un secreto de al menos 32 caracteres (`openssl rand -hex 32`), guárdalo en `.env` (o expórtalo como `CTIRAL_WEBHOOK_SECRET`) y arranca el servidor:
+1. Crea una **GitHub OAuth App** en **GitHub → Settings → Developer settings → OAuth Apps → New OAuth App**, activa **Enable Device Flow** y guarda su `Client ID` en `.env`:
 
    ```sh
-   go run . serve OWNER/REPO
+   CTIRAL_GITHUB_CLIENT_ID=Ov23li...
    ```
 
-   Ctiral escucha en `127.0.0.1:8090` en la ruta `/webhooks/github`.
+2. Inicia sesión en GitHub (abrirá el código para introducir en `github.com/login/device`):
 
-2. Expón `127.0.0.1:8090` mediante un proxy HTTPS o túnel para recibir peticiones de GitHub.
-3. En **Settings → Webhooks → Add webhook**, configura `https://tu-dominio/webhooks/github`, tipo `application/json`, el mismo secreto y **Just the push event**. Mantén activada la verificación SSL.
+   ```sh
+   go run . login
+   ```
 
-Ejecuta `go test ./...` para verificar los comandos y el webhook sin modificar Docker.
+3. Registra uno o varios repositorios (la primera vez indica tu URL HTTPS pública; en los siguientes ya queda guardada):
+
+   ```sh
+   go run . add https://github.com/OWNER/REPO https://tu-dominio.com
+   go run . add https://github.com/OWNER/OTRO-REPO
+   ```
+
+4. Arranca el servidor local en `127.0.0.1:8090` (detrás de tu proxy HTTPS o túnel):
+
+   ```sh
+   go run . serve
+   ```
+
+Las credenciales y repos registrados se guardan en `.ctiral.json` (permisos `0600`, ignorado por Git). Ejecuta `go test ./...` para verificar los comandos y el flujo de GitHub sin modificar Docker.

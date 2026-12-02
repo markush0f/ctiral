@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const help = `Uso: ctiral <comando>
@@ -15,7 +16,9 @@ const help = `Uso: ctiral <comando>
   list
   start NOMBRE
   stop NOMBRE
-  serve OWNER/REPO
+  login
+  add URL_GITHUB [URL_PUBLICA]
+  serve
   --help
 `
 
@@ -62,8 +65,18 @@ func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 			return fmt.Errorf("uso: ctiral %s NOMBRE", args[0])
 		}
 		out, err = docker.setState(args[0], args[1])
+	case "login":
+		if len(args) != 1 {
+			return errors.New("uso: ctiral login")
+		}
+		return runLogin(w, defaultGitHubClient(), time.Sleep)
+	case "add":
+		return runAdd(w, args[1:], defaultGitHubClient())
 	case "serve":
-		return runServer(args[1:])
+		if len(args) != 1 {
+			return errors.New("uso: ctiral serve")
+		}
+		return runServer()
 	default:
 		return fmt.Errorf("comando desconocido: %q; ejecuta ctiral --help", args[0])
 	}
