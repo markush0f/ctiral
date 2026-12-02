@@ -18,7 +18,7 @@ func TestCLI(t *testing.T) {
 		calls                         [][]string
 		dockerErr                     error
 	}{
-		{name: "help", args: []string{"--help"}, output: usage},
+		{name: "help", args: []string{"--help"}, output: help},
 		{name: "list", args: []string{"list"}, output: "app\n", calls: [][]string{{"ps", "--all", "--filter", "label=" + managedLabel, "--format", `table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}`}}},
 		{name: "deploy without port", args: []string{"deploy", "app", "nginx"}, output: id + "\n", calls: [][]string{append(base, "--", "nginx")}},
 		{name: "deploy with local port", args: []string{"deploy", "app", "nginx", "8081:80"}, output: id + "\n", calls: [][]string{append(base, "--publish", "127.0.0.1:8081:80", "--", "nginx")}},

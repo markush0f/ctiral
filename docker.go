@@ -58,6 +58,7 @@ func (docker dockerRunner) list() ([]byte, error) {
 	return docker("ps", "--all", "--filter", "label="+managedLabel, "--format", `table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}`)
 }
 
+// setState ensures the container is managed by Ctiral before starting or stopping it.
 func (docker dockerRunner) setState(action, name string) ([]byte, error) {
 	out, err := docker("container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "`+managedKey+`"}}`, "--", name)
 	if err != nil {

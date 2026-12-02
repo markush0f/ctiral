@@ -9,22 +9,24 @@ import (
 	"strings"
 )
 
-const usage = `Uso: ctiral <comando>
+const help = `Uso: ctiral <comando>
 
   deploy NOMBRE IMAGEN [PUERTO_LOCAL:PUERTO_CONTENEDOR]
   list
   start NOMBRE
   stop NOMBRE
-  serve OWNER/REPO PUERTO_CONTENEDOR [RUTA_SALUD]
+  serve OWNER/REPO
   --help
 `
 
+// Restrict container names and image refs to prevent Docker flag injection.
 var namePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,254}$`)
 
+// runCLI validates subcommand arguments and dispatches execution.
 func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
-		_, err := io.WriteString(w, usage)
+		_, err := io.WriteString(w, help)
 		return err
 	}
 
@@ -61,7 +63,7 @@ func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 		}
 		out, err = docker.setState(args[0], args[1])
 	case "serve":
-		return runServer(args[1:], docker)
+		return runServer(args[1:])
 	default:
 		return fmt.Errorf("comando desconocido: %q; ejecuta ctiral --help", args[0])
 	}

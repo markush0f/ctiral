@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,8 +33,12 @@ func TestGitHubWebhook(t *testing.T) {
 		{"oversized", "push", strings.Repeat("x", 2<<20+1), false, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			jobs := make(chan struct{}, 1)
-			handler := githubWebhook(repo, secret, jobs)
+			var gotRepo, gotRef, gotCommit string
+			calls := 0
+			handler := githubPushWebhook(repo, secret, func(fullName, ref, commit string) {
+				calls++
+				gotRepo, gotRef, gotCommit = fullName, ref, commit
+			})
 			req := func() *httptest.ResponseRecorder {
 				r := httptest.NewRequest("POST", "/webhooks/github", strings.NewReader(tc.body))
 				mac := hmac.New(sha256.New, secret)
@@ -49,16 +55,32 @@ func TestGitHubWebhook(t *testing.T) {
 			if res := req(); res.Code != tc.want {
 				t.Fatalf("status = %d, want %d", res.Code, tc.want)
 			}
-			size := 0
+			wantCalls := 0
 			if tc.want == 202 {
-				size = 1
-				if res := req(); res.Code != 202 {
-					t.Fatalf("status with pending job = %d, want 202", res.Code)
+				wantCalls = 1
+				if gotRepo != repo || gotRef != branch || gotCommit != strings.Repeat("a", 40) {
+					t.Fatalf("push = (%q, %q, %q), want (%q, %q, %q)", gotRepo, gotRef, gotCommit, repo, branch, strings.Repeat("a", 40))
 				}
 			}
-			if len(jobs) != size {
-				t.Fatalf("queued jobs = %d, want %d", len(jobs), size)
+			if calls != wantCalls {
+				t.Fatalf("onPush calls = %d, want %d", calls, wantCalls)
 			}
 		})
+	}
+}
+
+func TestWebhookSecret(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("# comment\nCTIRAL_WEBHOOK_SECRET=\"from-file\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CTIRAL_WEBHOOK_SECRET", "")
+	if got := webhookSecret(); got != "from-file" {
+		t.Fatalf("webhookSecret() = %q, want %q", got, "from-file")
+	}
+	t.Setenv("CTIRAL_WEBHOOK_SECRET", "from-env")
+	if got := webhookSecret(); got != "from-env" {
+		t.Fatalf("webhookSecret() with env = %q, want %q", got, "from-env")
 	}
 }
