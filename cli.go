@@ -15,6 +15,7 @@ const usage = `Uso: ctiral <comando>
   list
   start NOMBRE
   stop NOMBRE
+  serve OWNER/REPO PUERTO_CONTENEDOR [RUTA_SALUD]
   --help
 `
 
@@ -59,6 +60,8 @@ func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 			return fmt.Errorf("uso: ctiral %s NOMBRE", args[0])
 		}
 		out, err = docker.setState(args[0], args[1])
+	case "serve":
+		return runServer(args[1:], docker)
 	default:
 		return fmt.Errorf("comando desconocido: %q; ejecuta ctiral --help", args[0])
 	}
