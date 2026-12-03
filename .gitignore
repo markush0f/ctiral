@@ -1,4 +1,6 @@
 /ctiral
 /.ctiral.json
 /.ctiral-*
+/.ctiral.db
+/.ctiral.db-*
 /.env

@@ -25,6 +25,7 @@ const help = `Uso: ctiral <comando>
   volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]
   branch URL_GITHUB RAMA
   redeploy URL_GITHUB
+  history [URL_GITHUB]
   projects
   remove URL_GITHUB
   token
@@ -103,6 +104,8 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 		return runBranch(w, args[1:])
 	case "redeploy":
 		return runRedeploy(w, args[1:], defaultGitHubClient(), checkoutGitHubCommit, podman)
+	case "history":
+		return runHistory(w, args[1:])
 	case "projects":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral projects")

@@ -48,6 +48,7 @@ Cada servidor crea su propia **GitHub App** en 1 clic mediante el flujo **GitHub
    go run . volume remove OWNER/REPO appdata:/app/data
    go run . branch OWNER/REPO production
    go run . redeploy OWNER/REPO
+   go run . history [OWNER/REPO]
    go run . projects
    go run . remove https://github.com/OWNER/OTRO-REPO
    ```
@@ -65,8 +66,8 @@ Cada servidor crea su propia **GitHub App** en 1 clic mediante el flujo **GitHub
 `ctiral serve` expone la misma lógica de negocio del CLI bajo `/api/*` en `http://127.0.0.1:8090`. Todas las rutas `/api/*` exigen `Authorization: Bearer <TOKEN>` (obtén o genera el token con `go run . token`, guardado en `.ctiral.json` con permisos `0600`):
 
 - **Contenedores**: `GET /api/containers`, `POST /api/containers`, `POST /api/containers/{name}/start`, `POST /api/containers/{name}/stop`, `GET /api/containers/{name}/logs`, `DELETE /api/containers/{name}`.
-- **Proyectos**: `GET /api/projects`, `POST /api/projects`, `DELETE /api/projects/{owner}/{repo}`, `PUT /api/projects/{owner}/{repo}/branch`, `POST /api/projects/{owner}/{repo}/redeploy`.
+- **Proyectos**: `GET /api/projects`, `POST /api/projects`, `DELETE /api/projects/{owner}/{repo}`, `PUT /api/projects/{owner}/{repo}/branch`, `POST /api/projects/{owner}/{repo}/redeploy`, `GET /api/projects/{owner}/{repo}/deploys`, `GET /api/deploys`.
 - **Entorno y volúmenes**: `GET|PUT /api/projects/{owner}/{repo}/env`, `DELETE /api/projects/{owner}/{repo}/env/{key}`, `GET|POST|DELETE /api/projects/{owner}/{repo}/volumes`.
 - **GitHub**: `GET /api/github/repos`, `POST /api/github/login`.
 
-Las credenciales y repos registrados se guardan en `.ctiral.json` (permisos `0600`, ignorado por Git). Ejecuta `go test ./...` para verificar el CLI, la API y el flujo de GitHub sin modificar Podman.
+Las credenciales y repos registrados se guardan en `.ctiral.json` (permisos `0600`) y el historial de despliegues en `.ctiral.db` (SQLite en modo WAL, ambos ignorados por Git). Ejecuta `go test ./...` para verificar el CLI, la API, el historial y el flujo de GitHub sin modificar Podman.

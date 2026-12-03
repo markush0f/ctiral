@@ -1135,8 +1135,17 @@ func redeployProject(rawRepo string, gh githubClient, checkout gitCheckoutFunc, 
 	if err != nil {
 		return "", "", "", err
 	}
+	var store *deployStore
+	var recID int64
+	if s, err := openDeployStore(historyDBFile); err == nil {
+		store = s
+		defer store.Close()
+		recID, _ = store.record(repo, branch, sha, "cli", "running")
+	}
 	reuseToken := func(appState, int64) (string, error) { return token, nil }
-	if err := deployRepoCommit(st, repo, sha, installID, reuseToken, checkout, podman); err != nil {
+	err = deployRepoCommit(st, repo, sha, installID, reuseToken, checkout, podman)
+	_ = store.markFinished(recID, err)
+	if err != nil {
 		return "", "", "", err
 	}
 	return repo, branch, sha, nil

@@ -28,7 +28,7 @@ func TestAPIAuthAndContainers(t *testing.T) {
 	})
 
 	mux := http.NewServeMux()
-	newAPIServer("secret-api-token", githubClient{}, nil, podman, nil).register(mux)
+	newAPIServer("secret-api-token", githubClient{}, nil, podman, nil, nil).register(mux)
 
 	do := func(method, path, body, token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -127,13 +127,20 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	})
 	checkout := func(repo, sha, token, dir string) error { return nil }
 
+	store, err := openDeployStore(historyDBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
 	var queuedRepo, queuedSHA string
 	queue := newDeployQueue(func(repo, sha string, installationID int64) {
 		queuedRepo, queuedSHA = repo, sha
 	})
+	queue.store = store
 	gh := githubClient{webBase: ghSrv.URL, apiBase: ghSrv.URL, http: ghSrv.Client()}
 	mux := http.NewServeMux()
-	newAPIServer("tok123", gh, checkout, podman, queue).register(mux)
+	newAPIServer("tok123", gh, checkout, podman, queue, store).register(mux)
 
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -174,6 +181,12 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	queue.wait()
 	if queuedRepo != "markush0f/app1" || queuedSHA != commit {
 		t.Fatalf("queued deploy = (%q, %q), want (markush0f/app1, %q)", queuedRepo, queuedSHA, commit)
+	}
+	if w := do("GET", "/api/projects/markush0f/app1/deploys", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), commit) {
+		t.Fatalf("project deploys = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/deploys?limit=5", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"source":"api"`) {
+		t.Fatalf("all deploys = %d %s", w.Code, w.Body.String())
 	}
 	if w := do("DELETE", "/api/projects/markush0f/app1/env/SECRET_KEY", ""); w.Code != http.StatusOK {
 		t.Fatalf("unset env = %d %s", w.Code, w.Body.String())

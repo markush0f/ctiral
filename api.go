@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -16,18 +17,20 @@ type apiServer struct {
 	checkout gitCheckoutFunc
 	podman   podmanRunner
 	queue    *deployQueue
+	store    *deployStore
 
 	setupMu sync.RWMutex
 	setup   http.Handler
 }
 
-func newAPIServer(token string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner, queue *deployQueue) *apiServer {
+func newAPIServer(token string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner, queue *deployQueue, store *deployStore) *apiServer {
 	return &apiServer{
 		token:    []byte(token),
 		gh:       gh,
 		checkout: checkout,
 		podman:   podman,
 		queue:    queue,
+		store:    store,
 	}
 }
 
@@ -69,6 +72,8 @@ func (a *apiServer) register(mux *http.ServeMux) {
 	api.HandleFunc("DELETE /api/projects/{owner}/{repo}/volumes", a.handleRemoveVolume)
 	api.HandleFunc("PUT /api/projects/{owner}/{repo}/branch", a.handleSetBranch)
 	api.HandleFunc("POST /api/projects/{owner}/{repo}/redeploy", a.handleRedeployProject)
+	api.HandleFunc("GET /api/projects/{owner}/{repo}/deploys", a.handleProjectDeploys)
+	api.HandleFunc("GET /api/deploys", a.handleAllDeploys)
 
 	mux.Handle("/api/", a.requireAuth(api))
 }
@@ -418,12 +423,14 @@ func (a *apiServer) handleRedeployProject(w http.ResponseWriter, r *http.Request
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		a.queue.enqueue(repo, sha, installID)
-		writeJSON(w, http.StatusAccepted, map[string]string{
-			"repo":   repo,
-			"branch": branch,
-			"commit": sha,
-			"status": "queued",
+		recID, _ := a.store.record(repo, branch, sha, "api", "queued")
+		a.queue.enqueueWithID(repo, sha, installID, recID)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"deploy_id": recID,
+			"repo":      repo,
+			"branch":    branch,
+			"commit":    sha,
+			"status":    "queued",
 		})
 		return
 	}
@@ -433,4 +440,49 @@ func (a *apiServer) handleRedeployProject(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "branch": branch, "commit": sha, "status": "deployed"})
+}
+
+func parseLimitQuery(r *http.Request) int {
+	n, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+	if err != nil || n <= 0 || n > 200 {
+		return 20
+	}
+	return n
+}
+
+func (a *apiServer) handleAllDeploys(w http.ResponseWriter, r *http.Request) {
+	limit := parseLimitQuery(r)
+	var deploys []deployRecord
+	var err error
+	if a.store != nil {
+		deploys, err = a.store.list("", limit)
+	} else {
+		deploys, err = listDeployHistory("", limit)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deploys": deploys})
+}
+
+func (a *apiServer) handleProjectDeploys(w http.ResponseWriter, r *http.Request) {
+	rawRepo := r.PathValue("owner") + "/" + r.PathValue("repo")
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit := parseLimitQuery(r)
+	var deploys []deployRecord
+	if a.store != nil {
+		deploys, err = a.store.list(repo, limit)
+	} else {
+		deploys, err = listDeployHistory(repo, limit)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deploys": deploys})
 }

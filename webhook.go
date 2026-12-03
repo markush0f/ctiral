@@ -38,6 +38,11 @@ func runServer(podman podmanRunner) error {
 	if err != nil {
 		return err
 	}
+	store, err := openDeployStore(historyDBFile)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 	listener, err := net.Listen("tcp", webhookListen)
 	if err != nil {
 		return err
@@ -52,27 +57,35 @@ func runServer(podman podmanRunner) error {
 		return gh.installationToken(cur.AppID, cur.PrivateKeyPEM, installationID)
 	}
 
-	queue := newDeployQueue(func(repo, commit string, installationID int64) {
+	queue := newDeployQueue(func(repo, commit string, installationID int64) {})
+	queue.store = store
+	queue.runJob = func(job deployJob) {
+		_ = store.markRunning(job.recordID)
 		current, err := loadState(stateFile)
 		if err != nil {
-			log.Printf("[ctiral] Error leyendo estado para %s: %v", repo, err)
+			log.Printf("[ctiral] Error leyendo estado para %s: %v", job.repo, err)
+			_ = store.markFinished(job.recordID, err)
 			return
 		}
-		log.Printf("[ctiral] Desplegando %s (%s)...", repo, commit[:12])
-		if err := deployRepoCommit(current, repo, commit, installationID, fetchToken, checkoutGitHubCommit, podman); err != nil {
-			log.Printf("[ctiral] Error desplegando %s (%s): %v", repo, commit[:12], err)
+		log.Printf("[ctiral] Desplegando %s (%s)...", job.repo, job.commit[:12])
+		if err := deployRepoCommit(current, job.repo, job.commit, job.installationID, fetchToken, checkoutGitHubCommit, podman); err != nil {
+			log.Printf("[ctiral] Error desplegando %s (%s): %v", job.repo, job.commit[:12], err)
+			_ = store.markFinished(job.recordID, err)
 			return
 		}
-		log.Printf("[ctiral] Despliegue completado: %s (%s)", repo, commit[:12])
-	})
+		_ = store.markFinished(job.recordID, nil)
+		log.Printf("[ctiral] Despliegue completado: %s (%s)", job.repo, job.commit[:12])
+	}
 
 	mux := http.NewServeMux()
-	newAPIServer(apiToken, gh, checkoutGitHubCommit, podman, queue).register(mux)
+	newAPIServer(apiToken, gh, checkoutGitHubCommit, podman, queue, store).register(mux)
 	mux.Handle("/webhooks/github", dynamicWebhookHandler(func() (appState, error) {
 		return loadState(stateFile)
 	}, func(fullName, ref, commit string, installationID int64) {
 		log.Printf("[ctiral] Push recibido en %s (%s): %s", fullName, ref, commit)
-		queue.enqueue(fullName, commit, installationID)
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		recID, _ := store.record(fullName, branch, commit, "webhook", "queued")
+		queue.enqueueWithID(fullName, commit, installationID, recID)
 	}))
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("API disponible en http://%s/api (Bearer token via `ctiral token`)", webhookListen)
@@ -193,6 +206,7 @@ type deployJob struct {
 	repo           string
 	commit         string
 	installationID int64
+	recordID       int64
 }
 
 // deployQueue serializes deploys per repo and coalesces newer pushes while a build is running.
@@ -202,6 +216,8 @@ type deployQueue struct {
 	running map[string]bool
 	pending map[string]deployJob
 	run     func(repo, commit string, installationID int64)
+	runJob  func(job deployJob)
+	store   *deployStore
 }
 
 func newDeployQueue(run func(repo, commit string, installationID int64)) *deployQueue {
@@ -213,16 +229,30 @@ func newDeployQueue(run func(repo, commit string, installationID int64)) *deploy
 }
 
 func (q *deployQueue) enqueue(repo, commit string, installationID int64) {
+	q.enqueueWithID(repo, commit, installationID, 0)
+}
+
+func (q *deployQueue) enqueueWithID(repo, commit string, installationID, recordID int64) {
 	key := strings.ToLower(repo)
 	q.mu.Lock()
-	q.pending[key] = deployJob{repo: repo, commit: commit, installationID: installationID}
+	var supersededID int64
+	if prev, ok := q.pending[key]; ok && prev.recordID != 0 {
+		supersededID = prev.recordID
+	}
+	q.pending[key] = deployJob{repo: repo, commit: commit, installationID: installationID, recordID: recordID}
 	if q.running[key] {
 		q.mu.Unlock()
+		if supersededID != 0 {
+			_ = q.store.markFinished(supersededID, errors.New("reemplazado por un deploy más reciente"))
+		}
 		return
 	}
 	q.running[key] = true
 	q.wg.Add(1)
 	q.mu.Unlock()
+	if supersededID != 0 {
+		_ = q.store.markFinished(supersededID, errors.New("reemplazado por un deploy más reciente"))
+	}
 
 	go func() {
 		defer q.wg.Done()
@@ -236,7 +266,11 @@ func (q *deployQueue) enqueue(repo, commit string, installationID int64) {
 			}
 			delete(q.pending, key)
 			q.mu.Unlock()
-			q.run(job.repo, job.commit, job.installationID)
+			if q.runJob != nil {
+				q.runJob(job)
+			} else if q.run != nil {
+				q.run(job.repo, job.commit, job.installationID)
+			}
 		}
 	}()
 }
