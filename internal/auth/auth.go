@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"bufio"
@@ -13,24 +13,23 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"ctiral/internal/config"
 )
 
 const (
-	sessionCookieName = "ctiral_session"
-	sessionTTL        = 7 * 24 * time.Hour
+	SessionCookieName = "ctiral_session"
+	SessionTTL        = 7 * 24 * time.Hour
 	pbkdf2Iterations  = 600000
-	loginMaxAttempts  = 5
+	LoginMaxAttempts  = 5
 	loginWindow       = 15 * time.Minute
 )
 
-var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
-
-func hashPassword(password string) (string, error) {
+func HashPassword(password string) (string, error) {
 	if len(password) < 8 {
 		return "", errors.New("la contraseña debe tener al menos 8 caracteres")
 	}
@@ -45,7 +44,7 @@ func hashPassword(password string) (string, error) {
 	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", pbkdf2Iterations, hex.EncodeToString(salt), hex.EncodeToString(dk)), nil
 }
 
-func verifyPassword(encoded, password string) bool {
+func VerifyPassword(encoded, password string) bool {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
 		return false
@@ -69,27 +68,27 @@ func verifyPassword(encoded, password string) bool {
 	return hmac.Equal(got, want)
 }
 
-func setAdminCredentials(username, password string) error {
+func SetAdminCredentials(username, password string) error {
 	user := strings.TrimSpace(username)
-	if !usernamePattern.MatchString(user) {
+	if !config.UsernamePattern.MatchString(user) {
 		return errors.New("usuario inválido (2-64 caracteres alfanuméricos, ., _ o -)")
 	}
-	hash, err := hashPassword(password)
+	hash, err := HashPassword(password)
 	if err != nil {
 		return err
 	}
-	stateMu.Lock()
-	defer stateMu.Unlock()
-	st, err := loadState(stateFile)
+	config.StateMu.Lock()
+	defer config.StateMu.Unlock()
+	st, err := config.LoadState(config.StateFile)
 	if err != nil {
 		return err
 	}
 	st.AdminUser = user
 	st.AdminPassHash = hash
-	return saveState(stateFile, st)
+	return config.SaveState(config.StateFile, st)
 }
 
-func runSetPassword(w io.Writer, r io.Reader, args []string) error {
+func RunSetPassword(w io.Writer, r io.Reader, args []string) error {
 	if len(args) > 1 {
 		return errors.New("uso: ctiral set-password [USUARIO]")
 	}
@@ -114,15 +113,15 @@ func runSetPassword(w io.Writer, r io.Reader, args []string) error {
 		return err
 	}
 	password := strings.TrimRight(passLine, "\r\n")
-	if err := setAdminCredentials(user, password); err != nil {
+	if err := SetAdminCredentials(user, password); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(w, "Usuario admin %q guardado en %s\n", user, stateFile)
+	_, err = fmt.Fprintf(w, "Usuario admin %q guardado en %s\n", user, config.StateFile)
 	return err
 }
 
-func signSessionToken(secret []byte, username string, exp time.Time) (string, error) {
-	nonce, err := randomHex(8)
+func SignSessionToken(secret []byte, username string, exp time.Time) (string, error) {
+	nonce, err := config.RandomHex(8)
 	if err != nil {
 		return "", err
 	}
@@ -134,7 +133,7 @@ func signSessionToken(secret []byte, username string, exp time.Time) (string, er
 	return encoded + "." + sig, nil
 }
 
-func verifySessionToken(secret []byte, token string, now time.Time) (string, time.Time, bool) {
+func VerifySessionToken(secret []byte, token string, now time.Time) (string, time.Time, bool) {
 	encoded, sigText, ok := strings.Cut(token, ".")
 	if !ok || encoded == "" || sigText == "" || len(secret) == 0 {
 		return "", time.Time{}, false
@@ -167,11 +166,11 @@ func verifySessionToken(secret []byte, token string, now time.Time) (string, tim
 	return parts[0], exp, true
 }
 
-func isHTTPSRequest(r *http.Request) bool {
+func IsHTTPSRequest(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
-func clientIP(r *http.Request) string {
+func ClientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -179,17 +178,17 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// loginLimiter tracks recent failed login attempts per client IP to throttle brute force.
-type loginLimiter struct {
+// LoginLimiter tracks recent failed login attempts per client IP to throttle brute force.
+type LoginLimiter struct {
 	mu       sync.Mutex
 	attempts map[string][]time.Time
 }
 
-func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{attempts: make(map[string][]time.Time)}
+func NewLoginLimiter() *LoginLimiter {
+	return &LoginLimiter{attempts: make(map[string][]time.Time)}
 }
 
-func (l *loginLimiter) allow(ip string, now time.Time) bool {
+func (l *LoginLimiter) Allow(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := now.Add(-loginWindow)
@@ -204,16 +203,16 @@ func (l *loginLimiter) allow(ip string, now time.Time) bool {
 		return true
 	}
 	l.attempts[ip] = recent
-	return len(recent) < loginMaxAttempts
+	return len(recent) < LoginMaxAttempts
 }
 
-func (l *loginLimiter) recordFailure(ip string, now time.Time) {
+func (l *LoginLimiter) RecordFailure(ip string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.attempts[ip] = append(l.attempts[ip], now)
 }
 
-func (l *loginLimiter) reset(ip string) {
+func (l *LoginLimiter) Reset(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.attempts, ip)

@@ -1,27 +1,37 @@
-package main
+package api
 
 import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"ctiral/internal/auth"
+	"ctiral/internal/config"
+	"ctiral/internal/engine"
+	"ctiral/internal/git"
+	"ctiral/internal/github"
+	"ctiral/internal/runtime/docker"
+	"ctiral/internal/storage"
 )
 
-type apiServer struct {
+type Server struct {
 	token    []byte
-	gh       githubClient
-	checkout gitCheckoutFunc
-	podman   podmanRunner
-	queue    *deployQueue
-	store    *deployStore
+	gh       github.Client
+	checkout git.CheckoutFunc
+	podman   docker.Runner
+	queue    *engine.DeployQueue
+	store    *storage.DeployStore
 
-	limiter   *loginLimiter
+	limiter   *auth.LoginLimiter
 	revokedMu sync.Mutex
 	revoked   map[string]time.Time
 
@@ -29,22 +39,21 @@ type apiServer struct {
 	setup   http.Handler
 }
 
-func newAPIServer(token string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner, queue *deployQueue, store *deployStore) *apiServer {
-	return &apiServer{
+func NewServer(token string, gh github.Client, checkout git.CheckoutFunc, podman docker.Runner, queue *engine.DeployQueue, store *storage.DeployStore) *Server {
+	return &Server{
 		token:    []byte(token),
 		gh:       gh,
 		checkout: checkout,
 		podman:   podman,
 		queue:    queue,
 		store:    store,
-		limiter:  newLoginLimiter(),
+		limiter:  auth.NewLoginLimiter(),
 		revoked:  make(map[string]time.Time),
 	}
 }
 
-// register mounts all authenticated /api/* endpoints and dynamic /github/* setup routes on mux.
-func (a *apiServer) register(mux *http.ServeMux) {
-	// Public GitHub App Manifest setup routes, active only after POST /api/github/login.
+// Register mounts all authenticated /api/* endpoints, auth routes, and dynamic /github/* setup routes on mux.
+func (a *Server) Register(mux *http.ServeMux) {
 	setupProxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.setupMu.RLock()
 		h := a.setup
@@ -92,7 +101,88 @@ func (a *apiServer) register(mux *http.ServeMux) {
 	})))
 }
 
-func (a *apiServer) withCORS(next http.Handler) http.Handler {
+// DynamicWebhookHandler reloads state per request so `ctiral add` and `ctiral remove` take effect without restarting `serve`.
+func DynamicWebhookHandler(load func() (config.AppState, error), onPush func(repo, ref, commit string, installationID int64)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		st, err := load()
+		if err != nil || len(st.WebhookSecret) < 16 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		github.PushWebhook(st.Repos, st.Branches, []byte(st.WebhookSecret), onPush)(w, r)
+	}
+}
+
+// RunServer starts the local HTTP server for the authenticated REST API and GitHub webhooks.
+func RunServer(podman docker.Runner) error {
+	apiToken, err := config.EnsureAPIToken()
+	if err != nil {
+		return err
+	}
+	st, err := config.LoadState(config.StateFile)
+	if err != nil {
+		return err
+	}
+	store, err := storage.OpenDeployStore(config.HistoryDBFile)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	listener, err := net.Listen("tcp", config.WebhookListen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	gh := github.DefaultClient()
+	fetchToken := func(cur config.AppState, installationID int64) (string, error) {
+		if installationID == 0 || cur.AppID == 0 || cur.PrivateKeyPEM == "" {
+			return "", nil
+		}
+		return gh.InstallationToken(cur.AppID, cur.PrivateKeyPEM, installationID)
+	}
+
+	queue := engine.NewDeployQueue(nil)
+	queue.Store = store
+	queue.RunJob = func(job engine.DeployJob) {
+		_ = store.MarkRunning(job.RecordID)
+		current, err := config.LoadState(config.StateFile)
+		if err != nil {
+			log.Printf("[ctiral] Error leyendo estado para %s: %v", job.Repo, err)
+			_ = store.MarkFinished(job.RecordID, err)
+			return
+		}
+		log.Printf("[ctiral] Desplegando %s (%s)...", job.Repo, job.Commit[:12])
+		if err := engine.DeployRepoCommit(current, job.Repo, job.Commit, job.InstallationID, fetchToken, git.CheckoutGitHubCommit, podman); err != nil {
+			log.Printf("[ctiral] Error desplegando %s (%s): %v", job.Repo, job.Commit[:12], err)
+			_ = store.MarkFinished(job.RecordID, err)
+			return
+		}
+		_ = store.MarkFinished(job.RecordID, nil)
+		log.Printf("[ctiral] Despliegue completado: %s (%s)", job.Repo, job.Commit[:12])
+	}
+
+	mux := http.NewServeMux()
+	NewServer(apiToken, gh, git.CheckoutGitHubCommit, podman, queue, store).Register(mux)
+	mux.Handle("/webhooks/github", DynamicWebhookHandler(func() (config.AppState, error) {
+		return config.LoadState(config.StateFile)
+	}, func(fullName, ref, commit string, installationID int64) {
+		log.Printf("[ctiral] Push recibido en %s (%s): %s", fullName, ref, commit)
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		recID, _ := store.Record(fullName, branch, commit, "webhook", "queued")
+		queue.EnqueueWithID(fullName, commit, installationID, recID)
+	}))
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	log.Printf("API disponible en http://%s/api (login web o Bearer token via `ctiral token`)", config.WebhookListen)
+	if len(st.Repos) > 0 {
+		log.Printf("Escuchando webhooks de %d proyecto(s) (%s) en http://%s/webhooks/github", len(st.Repos), strings.Join(st.Repos, ", "), config.WebhookListen)
+	}
+	return srv.Serve(listener)
+}
+
+func (a *Server) withCORS(next http.Handler) http.Handler {
 	corsOrigin := strings.TrimSpace(os.Getenv("CTIRAL_CORS_ORIGIN"))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if corsOrigin != "" {
@@ -110,16 +200,16 @@ func (a *apiServer) withCORS(next http.Handler) http.Handler {
 	})
 }
 
-func (a *apiServer) authenticateRequest(r *http.Request) (string, bool) {
+func (a *Server) authenticateRequest(r *http.Request) (string, bool) {
 	if got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && len(a.token) > 0 && hmac.Equal([]byte(got), a.token) {
 		return "api-token", true
 	}
-	cookie, err := r.Cookie(sessionCookieName)
+	cookie, err := r.Cookie(auth.SessionCookieName)
 	if err != nil || cookie.Value == "" {
 		return "", false
 	}
 	now := time.Now()
-	user, _, ok := verifySessionToken(a.token, cookie.Value, now)
+	user, _, ok := auth.VerifySessionToken(a.token, cookie.Value, now)
 	if !ok {
 		return "", false
 	}
@@ -132,7 +222,7 @@ func (a *apiServer) authenticateRequest(r *http.Request) (string, bool) {
 	return user, true
 }
 
-func (a *apiServer) requireAuth(next http.Handler) http.Handler {
+func (a *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := a.authenticateRequest(r); !ok {
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -143,10 +233,10 @@ func (a *apiServer) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (a *apiServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+func (a *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := auth.ClientIP(r)
 	now := time.Now()
-	if !a.limiter.allow(ip, now) {
+	if !a.limiter.Allow(ip, now) {
 		writeJSONError(w, http.StatusTooManyRequests, "demasiados intentos fallidos; espera unos minutos")
 		return
 	}
@@ -158,7 +248,7 @@ func (a *apiServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	st, err := loadState(stateFile)
+	st, err := config.LoadState(config.StateFile)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -168,36 +258,36 @@ func (a *apiServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userOK := hmac.Equal([]byte(strings.TrimSpace(body.Username)), []byte(st.AdminUser))
-	passOK := verifyPassword(st.AdminPassHash, body.Password)
+	passOK := auth.VerifyPassword(st.AdminPassHash, body.Password)
 	if !userOK || !passOK {
-		a.limiter.recordFailure(ip, now)
+		a.limiter.RecordFailure(ip, now)
 		writeJSONError(w, http.StatusUnauthorized, "usuario o contraseña incorrectos")
 		return
 	}
-	a.limiter.reset(ip)
+	a.limiter.Reset(ip)
 
-	exp := now.Add(sessionTTL)
-	tok, err := signSessionToken(a.token, st.AdminUser, exp)
+	exp := now.Add(auth.SessionTTL)
+	tok, err := auth.SignSessionToken(a.token, st.AdminUser, exp)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     auth.SessionCookieName,
 		Value:    tok,
 		Path:     "/",
-		MaxAge:   int(sessionTTL.Seconds()),
+		MaxAge:   int(auth.SessionTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
+		Secure:   auth.IsHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": st.AdminUser})
 }
 
-func (a *apiServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+func (a *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
 		now := time.Now()
-		if _, exp, ok := verifySessionToken(a.token, cookie.Value, now); ok {
+		if _, exp, ok := auth.VerifySessionToken(a.token, cookie.Value, now); ok {
 			a.revokedMu.Lock()
 			for k, v := range a.revoked {
 				if now.After(v) {
@@ -209,19 +299,19 @@ func (a *apiServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
+		Name:     auth.SessionCookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   isHTTPSRequest(r),
+		Secure:   auth.IsHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (a *apiServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	st, _ := loadState(stateFile)
+func (a *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	st, _ := config.LoadState(config.StateFile)
 	configured := st.AdminUser != "" && st.AdminPassHash != ""
 	user, ok := a.authenticateRequest(r)
 	if !ok {
@@ -260,8 +350,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
-func (a *apiServer) handleListContainers(w http.ResponseWriter, r *http.Request) {
-	containers, err := a.podman.listContainers()
+func (a *Server) handleListContainers(w http.ResponseWriter, r *http.Request) {
+	containers, err := a.podman.ListContainers()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -269,7 +359,7 @@ func (a *apiServer) handleListContainers(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"containers": containers})
 }
 
-func (a *apiServer) handleDeployContainer(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleDeployContainer(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name  string `json:"name"`
 		Image string `json:"image"`
@@ -279,20 +369,20 @@ func (a *apiServer) handleDeployContainer(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !namePattern.MatchString(body.Name) || !imagePattern.MatchString(body.Image) {
+	if !config.NamePattern.MatchString(body.Name) || !config.ImagePattern.MatchString(body.Image) {
 		writeJSONError(w, http.StatusBadRequest, "nombre o referencia de imagen inválidos")
 		return
 	}
 	var host, port uint64
 	if strings.TrimSpace(body.Port) != "" {
 		var err error
-		host, port, err = parsePortMapping(body.Port)
+		host, port, err = config.ParsePortMapping(body.Port)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
-	out, err := a.podman.deploy(body.Name, body.Image, deployOptions{host: host, port: port})
+	out, err := a.podman.Deploy(body.Name, body.Image, docker.DeployOptions{Host: host, Port: port})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -303,14 +393,14 @@ func (a *apiServer) handleDeployContainer(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (a *apiServer) handleContainerAction(action string) http.HandlerFunc {
+func (a *Server) handleContainerAction(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
-		if !namePattern.MatchString(name) {
+		if !config.NamePattern.MatchString(name) {
 			writeJSONError(w, http.StatusBadRequest, "nombre de contenedor inválido")
 			return
 		}
-		out, err := a.podman.runManaged(name, action)
+		out, err := a.podman.RunManaged(name, action)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -319,13 +409,13 @@ func (a *apiServer) handleContainerAction(action string) http.HandlerFunc {
 	}
 }
 
-func (a *apiServer) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !namePattern.MatchString(name) {
+	if !config.NamePattern.MatchString(name) {
 		writeJSONError(w, http.StatusBadRequest, "nombre de contenedor inválido")
 		return
 	}
-	out, err := a.podman.runManaged(name, "logs", "--tail", "200")
+	out, err := a.podman.RunManaged(name, "logs", "--tail", "200")
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -333,13 +423,13 @@ func (a *apiServer) handleContainerLogs(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]string{"name": name, "logs": string(out)})
 }
 
-func (a *apiServer) handleRemoveContainer(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleRemoveContainer(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if !namePattern.MatchString(name) {
+	if !config.NamePattern.MatchString(name) {
 		writeJSONError(w, http.StatusBadRequest, "nombre de contenedor inválido")
 		return
 	}
-	out, err := a.podman.runManaged(name, "rm", "--force")
+	out, err := a.podman.RunManaged(name, "rm", "--force")
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -347,8 +437,8 @@ func (a *apiServer) handleRemoveContainer(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]string{"name": name, "id": strings.TrimSpace(string(out))})
 }
 
-func (a *apiServer) handleGitHubRepos(w http.ResponseWriter, r *http.Request) {
-	repos, registered, err := listGitHubRepos(a.gh)
+func (a *Server) handleGitHubRepos(w http.ResponseWriter, r *http.Request) {
+	repos, registered, err := github.ListGitHubRepos(a.gh)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -359,12 +449,12 @@ func (a *apiServer) handleGitHubRepos(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]item, 0, len(repos))
 	for _, repo := range repos {
-		items = append(items, item{Repo: repo, Registered: containsRepo(registered, repo)})
+		items = append(items, item{Repo: repo, Registered: config.ContainsRepo(registered, repo)})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"repos": items})
 }
 
-func (a *apiServer) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		PublicURL string `json:"public_url"`
 		AppName   string `json:"app_name"`
@@ -373,34 +463,34 @@ func (a *apiServer) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	publicURL, err := validatePublicURL(body.PublicURL)
+	publicURL, err := config.ValidatePublicURL(body.PublicURL)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	appName := strings.TrimSpace(body.AppName)
 	if appName != "" {
-		if !appNamePattern.MatchString(appName) {
+		if !config.AppNamePattern.MatchString(appName) {
 			writeJSONError(w, http.StatusBadRequest, "nombre de app inválido (1-34 caracteres alfanuméricos, espacios, - o _)")
 			return
 		}
 	} else {
-		suffix, err := randomHex(3)
+		suffix, err := config.RandomHex(3)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		appName = "ctiral-" + suffix
 	}
-	csrfState, err := randomHex(16)
+	csrfState, err := config.RandomHex(16)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	setupMux := manifestSetupMux(publicURL, appName, csrfState, a.gh, func(conv manifestConversion) error {
-		stateMu.Lock()
-		defer stateMu.Unlock()
-		st, err := loadState(stateFile)
+	setupMux := github.ManifestSetupMux(publicURL, appName, csrfState, a.gh, func(conv github.ManifestConversion) error {
+		config.StateMu.Lock()
+		defer config.StateMu.Unlock()
+		st, err := config.LoadState(config.StateFile)
 		if err != nil {
 			return err
 		}
@@ -409,7 +499,7 @@ func (a *apiServer) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 		st.PrivateKeyPEM = conv.PEM
 		st.WebhookSecret = conv.WebhookSecret
 		st.PublicURL = publicURL
-		if err := saveState(stateFile, st); err != nil {
+		if err := config.SaveState(config.StateFile, st); err != nil {
 			return err
 		}
 		a.setupMu.Lock()
@@ -427,8 +517,8 @@ func (a *apiServer) handleGitHubLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *apiServer) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	projects, err := listProjects()
+func (a *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	projects, err := config.ListProjects()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -436,7 +526,7 @@ func (a *apiServer) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
 }
 
-func (a *apiServer) handleAddProject(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleAddProject(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Repo string `json:"repo"`
 		Port string `json:"port"`
@@ -445,7 +535,7 @@ func (a *apiServer) handleAddProject(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo, _, updated, err := addProject(body.Repo, body.Port)
+	repo, _, updated, err := config.AddProject(body.Repo, body.Port)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -457,8 +547,8 @@ func (a *apiServer) handleAddProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, map[string]any{"repo": repo, "updated": updated})
 }
 
-func (a *apiServer) handleRemoveProject(w http.ResponseWriter, r *http.Request) {
-	repo, err := removeProject(r.PathValue("owner") + "/" + r.PathValue("repo"))
+func (a *Server) handleRemoveProject(w http.ResponseWriter, r *http.Request) {
+	repo, err := config.RemoveProject(r.PathValue("owner") + "/" + r.PathValue("repo"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -466,8 +556,8 @@ func (a *apiServer) handleRemoveProject(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]string{"removed": repo})
 }
 
-func (a *apiServer) handleListEnv(w http.ResponseWriter, r *http.Request) {
-	keys, err := listProjectEnvKeys(r.PathValue("owner") + "/" + r.PathValue("repo"))
+func (a *Server) handleListEnv(w http.ResponseWriter, r *http.Request) {
+	keys, err := config.ListProjectEnvKeys(r.PathValue("owner") + "/" + r.PathValue("repo"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -475,7 +565,7 @@ func (a *apiServer) handleListEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
-func (a *apiServer) handleSetEnv(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Key   string `json:"key"`
 		Value string `json:"value"`
@@ -484,7 +574,7 @@ func (a *apiServer) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo, err := setProjectEnv(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Key, body.Value)
+	repo, err := config.SetProjectEnv(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Key, body.Value)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -492,9 +582,9 @@ func (a *apiServer) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "key": body.Key})
 }
 
-func (a *apiServer) handleUnsetEnv(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleUnsetEnv(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
-	repo, err := unsetProjectEnv(r.PathValue("owner")+"/"+r.PathValue("repo"), key)
+	repo, err := config.UnsetProjectEnv(r.PathValue("owner")+"/"+r.PathValue("repo"), key)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -502,8 +592,8 @@ func (a *apiServer) handleUnsetEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "removed": key})
 }
 
-func (a *apiServer) handleListVolumes(w http.ResponseWriter, r *http.Request) {
-	vols, err := listProjectVolumes(r.PathValue("owner") + "/" + r.PathValue("repo"))
+func (a *Server) handleListVolumes(w http.ResponseWriter, r *http.Request) {
+	vols, err := config.ListProjectVolumes(r.PathValue("owner") + "/" + r.PathValue("repo"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -511,7 +601,7 @@ func (a *apiServer) handleListVolumes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"volumes": vols})
 }
 
-func (a *apiServer) handleAddVolume(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleAddVolume(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Volume string `json:"volume"`
 	}
@@ -519,7 +609,7 @@ func (a *apiServer) handleAddVolume(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo, vol, existed, err := addProjectVolume(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Volume)
+	repo, vol, existed, err := config.AddProjectVolume(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Volume)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -531,7 +621,7 @@ func (a *apiServer) handleAddVolume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, map[string]any{"repo": repo, "volume": vol, "existed": existed})
 }
 
-func (a *apiServer) handleRemoveVolume(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleRemoveVolume(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Volume string `json:"volume"`
 	}
@@ -539,7 +629,7 @@ func (a *apiServer) handleRemoveVolume(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo, vol, err := removeProjectVolume(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Volume)
+	repo, vol, err := config.RemoveProjectVolume(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Volume)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -547,7 +637,7 @@ func (a *apiServer) handleRemoveVolume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "removed": vol})
 }
 
-func (a *apiServer) handleSetBranch(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleSetBranch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Branch string `json:"branch"`
 	}
@@ -555,7 +645,7 @@ func (a *apiServer) handleSetBranch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	repo, branch, err := setProjectBranch(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Branch)
+	repo, branch, err := config.SetProjectBranch(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Branch)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -563,16 +653,16 @@ func (a *apiServer) handleSetBranch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "branch": branch})
 }
 
-func (a *apiServer) handleRedeployProject(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleRedeployProject(w http.ResponseWriter, r *http.Request) {
 	rawRepo := r.PathValue("owner") + "/" + r.PathValue("repo")
 	if a.queue != nil {
-		_, repo, branch, installID, _, sha, err := resolveProjectCommit(rawRepo, a.gh)
+		_, repo, branch, installID, _, sha, err := engine.ResolveProjectCommit(rawRepo, a.gh)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		recID, _ := a.store.record(repo, branch, sha, "api", "queued")
-		a.queue.enqueueWithID(repo, sha, installID, recID)
+		recID, _ := a.store.Record(repo, branch, sha, "api", "queued")
+		a.queue.EnqueueWithID(repo, sha, installID, recID)
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"deploy_id": recID,
 			"repo":      repo,
@@ -582,7 +672,7 @@ func (a *apiServer) handleRedeployProject(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	repo, branch, sha, err := redeployProject(rawRepo, a.gh, a.checkout, a.podman)
+	repo, branch, sha, err := engine.RedeployProject(rawRepo, a.gh, a.checkout, a.podman)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -598,14 +688,14 @@ func parseLimitQuery(r *http.Request) int {
 	return n
 }
 
-func (a *apiServer) handleAllDeploys(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleAllDeploys(w http.ResponseWriter, r *http.Request) {
 	limit := parseLimitQuery(r)
-	var deploys []deployRecord
+	var deploys []storage.DeployRecord
 	var err error
 	if a.store != nil {
-		deploys, err = a.store.list("", limit)
+		deploys, err = a.store.List("", limit)
 	} else {
-		deploys, err = listDeployHistory("", limit)
+		deploys, err = storage.ListDeployHistory("", limit)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -614,19 +704,19 @@ func (a *apiServer) handleAllDeploys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deploys": deploys})
 }
 
-func (a *apiServer) handleProjectDeploys(w http.ResponseWriter, r *http.Request) {
+func (a *Server) handleProjectDeploys(w http.ResponseWriter, r *http.Request) {
 	rawRepo := r.PathValue("owner") + "/" + r.PathValue("repo")
-	repo, err := parseGitHubRepo(rawRepo)
+	repo, err := config.ParseGitHubRepo(rawRepo)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	limit := parseLimitQuery(r)
-	var deploys []deployRecord
+	var deploys []storage.DeployRecord
 	if a.store != nil {
-		deploys, err = a.store.list(repo, limit)
+		deploys, err = a.store.List(repo, limit)
 	} else {
-		deploys, err = listDeployHistory(repo, limit)
+		deploys, err = storage.ListDeployHistory(repo, limit)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

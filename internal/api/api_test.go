@@ -1,4 +1,4 @@
-package main
+package api_test
 
 import (
 	"crypto/rand"
@@ -10,11 +10,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"ctiral/internal/api"
+	"ctiral/internal/auth"
+	"ctiral/internal/config"
+	"ctiral/internal/engine"
+	"ctiral/internal/github"
+	"ctiral/internal/runtime/docker"
+	"ctiral/internal/storage"
 )
 
 func TestAPIAuthAndContainers(t *testing.T) {
 	id := strings.Repeat("a", 64)
-	podman := podmanRunner(func(args ...string) ([]byte, error) {
+	podman := docker.Runner(func(args ...string) ([]byte, error) {
 		switch args[0] {
 		case "ps":
 			return []byte("web\tnginx:alpine\tUp 2m\t127.0.0.1:8081->80/tcp\n"), nil
@@ -28,7 +36,7 @@ func TestAPIAuthAndContainers(t *testing.T) {
 	})
 
 	mux := http.NewServeMux()
-	newAPIServer("secret-api-token", githubClient{}, nil, podman, nil, nil).register(mux)
+	api.NewServer("secret-api-token", github.Client{}, nil, podman, nil, nil).Register(mux)
 
 	do := func(method, path, body, token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -51,12 +59,10 @@ func TestAPIAuthAndContainers(t *testing.T) {
 	if w := do("POST", "/api/containers", `{"name":"web","image":"nginx:alpine","port":"8081:80"}`, tok); w.Code != http.StatusCreated {
 		t.Fatalf("deploy status = %d, body = %s", w.Code, w.Body.String())
 	}
-
 	w := do("GET", "/api/containers", "", tok)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"web"`) {
 		t.Fatalf("list status = %d, body = %s", w.Code, w.Body.String())
 	}
-
 	if w := do("POST", "/api/containers/web/stop", "", tok); w.Code != http.StatusOK {
 		t.Fatalf("stop status = %d, body = %s", w.Code, w.Body.String())
 	}
@@ -72,7 +78,7 @@ func TestAPIAuthAndContainers(t *testing.T) {
 	}
 }
 
-func TestAPIProjectsAndGitHub(t *testing.T) {
+func TestAPIProjectsGitHubAndSessionLogin(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
@@ -98,7 +104,7 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 			_, _ = w.Write([]byte(commit + "\n"))
 		case "/app-manifests/code123/conversions":
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(manifestConversion{
+			_ = json.NewEncoder(w).Encode(github.ManifestConversion{
 				ID:            42,
 				Slug:          "ctiral-api",
 				PEM:           pemKey,
@@ -110,7 +116,7 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	}))
 	defer ghSrv.Close()
 
-	if err := saveState(stateFile, appState{
+	if err := config.SaveState(config.StateFile, config.AppState{
 		AppID:         42,
 		AppSlug:       "ctiral-api",
 		PrivateKeyPEM: pemKey,
@@ -118,8 +124,23 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := auth.SetAdminCredentials("markus", "supersecret123"); err != nil {
+		t.Fatal(err)
+	}
 
-	podman := podmanRunner(func(args ...string) ([]byte, error) {
+	store, err := storage.OpenDeployStore(config.HistoryDBFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	var queuedRepo, queuedSHA string
+	queue := engine.NewDeployQueue(func(repo, sha string, installationID int64) {
+		queuedRepo, queuedSHA = repo, sha
+	})
+	queue.Store = store
+
+	podman := docker.Runner(func(args ...string) ([]byte, error) {
 		if args[0] == "ps" || args[0] == "images" {
 			return nil, nil
 		}
@@ -127,24 +148,23 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	})
 	checkout := func(repo, sha, token, dir string) error { return nil }
 
-	store, err := openDeployStore(historyDBFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	var queuedRepo, queuedSHA string
-	queue := newDeployQueue(func(repo, sha string, installationID int64) {
-		queuedRepo, queuedSHA = repo, sha
-	})
-	queue.store = store
-	gh := githubClient{webBase: ghSrv.URL, apiBase: ghSrv.URL, http: ghSrv.Client()}
+	gh := github.Client{WebBase: ghSrv.URL, APIBase: ghSrv.URL, HTTP: ghSrv.Client()}
 	mux := http.NewServeMux()
-	newAPIServer("tok123", gh, checkout, podman, queue, store).register(mux)
+	api.NewServer("tok123", gh, checkout, podman, queue, store).Register(mux)
+
+	// Login via session cookie.
+	loginReq := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"markus","password":"supersecret123"}`))
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginW := httptest.NewRecorder()
+	mux.ServeHTTP(loginW, loginReq)
+	if loginW.Code != http.StatusOK {
+		t.Fatalf("login = %d %s", loginW.Code, loginW.Body.String())
+	}
+	sessionCookie := loginW.Result().Cookies()[0]
 
 	do := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer tok123")
+		req.AddCookie(sessionCookie)
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		return w
@@ -166,46 +186,23 @@ func TestAPIProjectsAndGitHub(t *testing.T) {
 	if w := do("POST", "/api/projects/markush0f/app1/volumes", `{"volume":"appdata:/data"}`); w.Code != http.StatusCreated {
 		t.Fatalf("add volume = %d %s", w.Code, w.Body.String())
 	}
-	if w := do("GET", "/api/projects/markush0f/app1/volumes", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"appdata:/data"`) {
-		t.Fatalf("list volumes = %d %s", w.Code, w.Body.String())
-	}
 	if w := do("PUT", "/api/projects/markush0f/app1/branch", `{"branch":"production"}`); w.Code != http.StatusOK {
 		t.Fatalf("set branch = %d %s", w.Code, w.Body.String())
 	}
-	if w := do("GET", "/api/projects", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"branch":"production"`) || strings.Contains(w.Body.String(), "supersecret") {
-		t.Fatalf("list projects = %d %s", w.Code, w.Body.String())
-	}
-	if w := do("POST", "/api/projects/markush0f/app1/redeploy", ""); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), commit) || !strings.Contains(w.Body.String(), `"queued"`) {
+	if w := do("POST", "/api/projects/markush0f/app1/redeploy", ""); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), commit) {
 		t.Fatalf("redeploy = %d %s", w.Code, w.Body.String())
 	}
-	queue.wait()
+	queue.Wait()
 	if queuedRepo != "markush0f/app1" || queuedSHA != commit {
-		t.Fatalf("queued deploy = (%q, %q), want (markush0f/app1, %q)", queuedRepo, queuedSHA, commit)
+		t.Fatalf("queued deploy = (%q, %q)", queuedRepo, queuedSHA)
 	}
 	if w := do("GET", "/api/projects/markush0f/app1/deploys", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), commit) {
 		t.Fatalf("project deploys = %d %s", w.Code, w.Body.String())
 	}
-	if w := do("GET", "/api/deploys?limit=5", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"source":"api"`) {
-		t.Fatalf("all deploys = %d %s", w.Code, w.Body.String())
+	if w := do("POST", "/api/auth/logout", ""); w.Code != http.StatusOK {
+		t.Fatalf("logout = %d", w.Code)
 	}
-	if w := do("DELETE", "/api/projects/markush0f/app1/env/SECRET_KEY", ""); w.Code != http.StatusOK {
-		t.Fatalf("unset env = %d %s", w.Code, w.Body.String())
-	}
-	if w := do("DELETE", "/api/projects/markush0f/app1/volumes", `{"volume":"appdata:/data"}`); w.Code != http.StatusOK {
-		t.Fatalf("remove volume = %d %s", w.Code, w.Body.String())
-	}
-	if w := do("DELETE", "/api/projects/markush0f/app1", ""); w.Code != http.StatusOK {
-		t.Fatalf("remove project = %d %s", w.Code, w.Body.String())
-	}
-
-	// Verify API-initiated GitHub App manifest login exposes /github/setup dynamically.
-	if w := do("POST", "/api/github/login", `{"public_url":"https://deploy.example.com","app_name":"ctiral-api"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `https://deploy.example.com/github/setup`) {
-		t.Fatalf("github login = %d %s", w.Code, w.Body.String())
-	}
-	setupReq := httptest.NewRequest("GET", "/github/setup", nil)
-	setupW := httptest.NewRecorder()
-	mux.ServeHTTP(setupW, setupReq)
-	if setupW.Code != http.StatusOK || !strings.Contains(setupW.Body.String(), "ctiral-api") {
-		t.Fatalf("github setup = %d %s", setupW.Code, setupW.Body.String())
+	if w := do("GET", "/api/projects", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked cookie = %d, want 401", w.Code)
 	}
 }

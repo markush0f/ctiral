@@ -1,20 +1,17 @@
-package main
+package storage
 
 import (
 	"database/sql"
-	"errors"
-	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
 
+	"ctiral/internal/config"
+
 	_ "modernc.org/sqlite"
 )
 
-const historyDBFile = ".ctiral.db"
-
-type deployRecord struct {
+type DeployRecord struct {
 	ID         int64  `json:"id"`
 	Repo       string `json:"repo"`
 	Branch     string `json:"branch"`
@@ -26,11 +23,11 @@ type deployRecord struct {
 	FinishedAt string `json:"finished_at,omitempty"`
 }
 
-type deployStore struct {
+type DeployStore struct {
 	db *sql.DB
 }
 
-func openDeployStore(path string) (*deployStore, error) {
+func OpenDeployStore(path string) (*DeployStore, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -59,17 +56,17 @@ func openDeployStore(path string) (*deployStore, error) {
 		}
 	}
 	_ = os.Chmod(path, 0o600)
-	return &deployStore{db: db}, nil
+	return &DeployStore{db: db}, nil
 }
 
-func (s *deployStore) Close() error {
+func (s *DeployStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
 	return s.db.Close()
 }
 
-func (s *deployStore) record(repo, branch, commit, source, status string) (int64, error) {
+func (s *DeployStore) Record(repo, branch, commit, source, status string) (int64, error) {
 	if s == nil {
 		return 0, nil
 	}
@@ -84,7 +81,7 @@ func (s *deployStore) record(repo, branch, commit, source, status string) (int64
 	return res.LastInsertId()
 }
 
-func (s *deployStore) markRunning(id int64) error {
+func (s *DeployStore) MarkRunning(id int64) error {
 	if s == nil || id == 0 {
 		return nil
 	}
@@ -92,7 +89,7 @@ func (s *deployStore) markRunning(id int64) error {
 	return err
 }
 
-func (s *deployStore) markFinished(id int64, deployErr error) error {
+func (s *DeployStore) MarkFinished(id int64, deployErr error) error {
 	if s == nil || id == 0 {
 		return nil
 	}
@@ -106,7 +103,7 @@ func (s *deployStore) markFinished(id int64, deployErr error) error {
 	return err
 }
 
-func (s *deployStore) list(repo string, limit int) ([]deployRecord, error) {
+func (s *DeployStore) List(repo string, limit int) ([]DeployRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
@@ -128,9 +125,9 @@ func (s *deployStore) list(repo string, limit int) ([]deployRecord, error) {
 	}
 	defer rows.Close()
 
-	deploys := []deployRecord{}
+	deploys := []DeployRecord{}
 	for rows.Next() {
-		var rec deployRecord
+		var rec DeployRecord
 		if err := rows.Scan(&rec.ID, &rec.Repo, &rec.Branch, &rec.Commit, &rec.Source, &rec.Status, &rec.Error, &rec.StartedAt, &rec.FinishedAt); err != nil {
 			return nil, err
 		}
@@ -139,54 +136,19 @@ func (s *deployStore) list(repo string, limit int) ([]deployRecord, error) {
 	return deploys, rows.Err()
 }
 
-func listDeployHistory(rawRepo string, limit int) ([]deployRecord, error) {
+func ListDeployHistory(rawRepo string, limit int) ([]DeployRecord, error) {
 	repo := ""
 	if strings.TrimSpace(rawRepo) != "" {
 		var err error
-		repo, err = parseGitHubRepo(rawRepo)
+		repo, err = config.ParseGitHubRepo(rawRepo)
 		if err != nil {
 			return nil, err
 		}
 	}
-	store, err := openDeployStore(historyDBFile)
+	store, err := OpenDeployStore(config.HistoryDBFile)
 	if err != nil {
 		return nil, err
 	}
 	defer store.Close()
-	return store.list(repo, limit)
-}
-
-func runHistory(w io.Writer, args []string) error {
-	if len(args) > 1 {
-		return errors.New("uso: ctiral history [URL_GITHUB]")
-	}
-	rawRepo := ""
-	if len(args) == 1 {
-		rawRepo = args[0]
-	}
-	deploys, err := listDeployHistory(rawRepo, 20)
-	if err != nil {
-		return err
-	}
-	if len(deploys) == 0 {
-		_, err = fmt.Fprintln(w, "No hay despliegues registrados.")
-		return err
-	}
-	if _, err = fmt.Fprintln(w, "ID\tREPO\tRAMA\tCOMMIT\tORIGEN\tESTADO\tFECHA\tERROR"); err != nil {
-		return err
-	}
-	for _, d := range deploys {
-		shortSHA := d.Commit
-		if len(shortSHA) > 12 {
-			shortSHA = shortSHA[:12]
-		}
-		errMsg := d.Error
-		if errMsg == "" {
-			errMsg = "-"
-		}
-		if _, err = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Repo, d.Branch, shortSHA, d.Source, d.Status, d.StartedAt, errMsg); err != nil {
-			return err
-		}
-	}
-	return nil
+	return store.List(repo, limit)
 }

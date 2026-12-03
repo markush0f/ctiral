@@ -1,4 +1,4 @@
-package main
+package docker
 
 import (
 	"context"
@@ -12,15 +12,15 @@ import (
 )
 
 // Keep the existing label so the CLI can manage containers created by the web panel.
-const managedKey = "io.ctiral.managed"
-const managedLabel = managedKey + "=true"
+const ManagedKey = "io.ctiral.managed"
+const ManagedLabel = ManagedKey + "=true"
 
 var idPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
-type podmanRunner func(...string) ([]byte, error)
+type Runner func(...string) ([]byte, error)
 
-// runPodman invokes the Podman CLI without a shell and leaves pull progress on stderr.
-func runPodman(args ...string) ([]byte, error) {
+// RunPodman invokes the Podman CLI without a shell and leaves pull progress on stderr.
+func RunPodman(args ...string) ([]byte, error) {
 	timeout := 3 * time.Minute
 	if args[0] == "build" {
 		timeout = 15 * time.Minute
@@ -46,10 +46,10 @@ func runPodman(args ...string) ([]byte, error) {
 	return out, nil
 }
 
-type deployOptions struct {
-	host, port uint64
-	env        map[string]string
-	volumes    []string
+type DeployOptions struct {
+	Host, Port uint64
+	Env        map[string]string
+	Volumes    []string
 }
 
 func writeTempEnvFile(env map[string]string) (string, error) {
@@ -82,17 +82,17 @@ func writeTempEnvFile(env map[string]string) (string, error) {
 	return path, nil
 }
 
-func (podman podmanRunner) deploy(name, image string, opts deployOptions) ([]byte, error) {
-	cmd := []string{"run", "--detach", "--restart=unless-stopped", "--name", name, "--label", managedLabel}
-	if opts.host != 0 {
+func (podman Runner) Deploy(name, image string, opts DeployOptions) ([]byte, error) {
+	cmd := []string{"run", "--detach", "--restart=unless-stopped", "--name", name, "--label", ManagedLabel}
+	if opts.Host != 0 {
 		// Bind the published port only to the host's loopback interface.
-		cmd = append(cmd, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", opts.host, opts.port))
+		cmd = append(cmd, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", opts.Host, opts.Port))
 	}
-	for _, vol := range opts.volumes {
+	for _, vol := range opts.Volumes {
 		cmd = append(cmd, "--volume", vol)
 	}
-	if len(opts.env) > 0 {
-		envFile, err := writeTempEnvFile(opts.env)
+	if len(opts.Env) > 0 {
+		envFile, err := writeTempEnvFile(opts.Env)
 		if err != nil {
 			return nil, err
 		}
@@ -102,23 +102,23 @@ func (podman podmanRunner) deploy(name, image string, opts deployOptions) ([]byt
 	return podman(append(cmd, "--", image)...)
 }
 
-func (podman podmanRunner) list() ([]byte, error) {
-	return podman("ps", "--all", "--filter", "label="+managedLabel, "--format", `table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}`)
+func (podman Runner) List() ([]byte, error) {
+	return podman("ps", "--all", "--filter", "label="+ManagedLabel, "--format", `table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}`)
 }
 
-type containerInfo struct {
+type ContainerInfo struct {
 	Name   string `json:"name"`
 	Image  string `json:"image"`
 	Status string `json:"status"`
 	Ports  string `json:"ports"`
 }
 
-func (podman podmanRunner) listContainers() ([]containerInfo, error) {
-	out, err := podman("ps", "--all", "--filter", "label="+managedLabel, "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}")
+func (podman Runner) ListContainers() ([]ContainerInfo, error) {
+	out, err := podman("ps", "--all", "--filter", "label="+ManagedLabel, "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}")
 	if err != nil {
 		return nil, err
 	}
-	containers := []containerInfo{}
+	containers := []ContainerInfo{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if line == "" {
 			continue
@@ -127,7 +127,7 @@ func (podman podmanRunner) listContainers() ([]containerInfo, error) {
 		for len(parts) < 4 {
 			parts = append(parts, "")
 		}
-		containers = append(containers, containerInfo{
+		containers = append(containers, ContainerInfo{
 			Name:   parts[0],
 			Image:  parts[1],
 			Status: parts[2],
@@ -137,9 +137,9 @@ func (podman podmanRunner) listContainers() ([]containerInfo, error) {
 	return containers, nil
 }
 
-// inspectManaged verifies the container is managed by Ctiral and returns its full 64-char ID.
-func (podman podmanRunner) inspectManaged(name string) (string, error) {
-	out, err := podman("container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "`+managedKey+`"}}`, "--", name)
+// InspectManaged verifies the container is managed by Ctiral and returns its full 64-char ID.
+func (podman Runner) InspectManaged(name string) (string, error) {
+	out, err := podman("container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "`+ManagedKey+`"}}`, "--", name)
 	if err != nil {
 		return "", err
 	}
@@ -151,9 +151,9 @@ func (podman podmanRunner) inspectManaged(name string) (string, error) {
 	return fields[0], nil
 }
 
-// runManaged ensures the container is managed by Ctiral before running a Podman action on its ID.
-func (podman podmanRunner) runManaged(name string, args ...string) ([]byte, error) {
-	id, err := podman.inspectManaged(name)
+// RunManaged ensures the container is managed by Ctiral before running a Podman action on its ID.
+func (podman Runner) RunManaged(name string, args ...string) ([]byte, error) {
+	id, err := podman.InspectManaged(name)
 	if err != nil {
 		return nil, err
 	}
@@ -161,19 +161,19 @@ func (podman podmanRunner) runManaged(name string, args ...string) ([]byte, erro
 	return podman(append(args, id)...)
 }
 
-func (podman podmanRunner) build(tag, dir string) error {
+func (podman Runner) Build(tag, dir string) error {
 	_, err := podman("build", "--tag", tag, "--", dir)
 	return err
 }
 
-// redeploy replaces an existing Ctiral-managed container (if any) and starts the new image.
-func (podman podmanRunner) redeploy(name, image string, opts deployOptions) ([]byte, error) {
+// Redeploy replaces an existing Ctiral-managed container (if any) and starts the new image.
+func (podman Runner) Redeploy(name, image string, opts DeployOptions) ([]byte, error) {
 	out, err := podman("ps", "--all", "--no-trunc", "--filter", "name=^"+name+"$", "--format", "{{.ID}}")
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(string(out)) != "" {
-		id, err := podman.inspectManaged(name)
+		id, err := podman.InspectManaged(name)
 		if err != nil {
 			return nil, err
 		}
@@ -181,11 +181,11 @@ func (podman podmanRunner) redeploy(name, image string, opts deployOptions) ([]b
 			return nil, err
 		}
 	}
-	return podman.deploy(name, image, opts)
+	return podman.Deploy(name, image, opts)
 }
 
-// pruneOldImages removes older ctiral-<name>:* images after a successful redeploy, keeping keepImage.
-func (podman podmanRunner) pruneOldImages(name, keepImage string) {
+// PruneOldImages removes older ctiral-<name>:* images after a successful redeploy, keeping keepImage.
+func (podman Runner) PruneOldImages(name, keepImage string) {
 	out, err := podman("images", "--filter", "reference=ctiral-"+name, "--format", "{{.Repository}}:{{.Tag}}")
 	if err != nil {
 		return
