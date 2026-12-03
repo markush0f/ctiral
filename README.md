@@ -34,15 +34,25 @@ Cada servidor crea su propia **GitHub App** en 1 clic mediante el flujo **GitHub
 
    Abre `https://tu-dominio.com/github/setup` en tu navegador, pulsa **Create GitHub App** en GitHub e instálala en los repositorios que quieras desplegar.
 
-2. Registra los repositorios y su puerto opcional (sin argumentos abre un selector con los repos de tu GitHub App; puedes re-ejecutar `add` para cambiar el puerto):
+2. Registra los repositorios y configura su puerto, variables de entorno, volúmenes o rama (sin argumentos, `add` abre un selector con los repos de tu GitHub App):
 
    ```sh
    go run . repos
    go run . add
    go run . add https://github.com/OWNER/REPO 8081:80
+   go run . env set OWNER/REPO DB_URL=postgres://...
+   go run . env list OWNER/REPO
+   go run . env unset OWNER/REPO DB_URL
+   go run . volume add OWNER/REPO appdata:/app/data
+   go run . volume list OWNER/REPO
+   go run . volume remove OWNER/REPO appdata:/app/data
+   go run . branch OWNER/REPO production
+   go run . redeploy OWNER/REPO
    go run . projects
    go run . remove https://github.com/OWNER/OTRO-REPO
    ```
+
+   Los contenedores se lanzan con `--restart=unless-stopped`, las variables se inyectan mediante `--env-file` temporal (`0600`) y tras cada despliegue exitoso se limpian las imágenes anteriores del proyecto.
 
 3. Arranca el servidor local en `127.0.0.1:8090` (recarga `.ctiral.json` automáticamente al añadir o eliminar proyectos):
 

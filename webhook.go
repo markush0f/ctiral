@@ -85,7 +85,7 @@ func dynamicWebhookHandler(load func() (appState, error), onPush func(repo, ref,
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		githubPushWebhook(st.Repos, []byte(st.WebhookSecret), onPush)(w, r)
+		githubPushWebhook(st.Repos, st.Branches, []byte(st.WebhookSecret), onPush)(w, r)
 	}
 }
 
@@ -240,8 +240,8 @@ func (q *deployQueue) wait() {
 	q.wg.Wait()
 }
 
-// githubPushWebhook verifies GitHub's HMAC-SHA256 signature and calls onPush for pushes to main on registered repos.
-func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, commit string, installationID int64)) http.HandlerFunc {
+// githubPushWebhook verifies GitHub's HMAC-SHA256 signature and calls onPush for pushes to each registered repo's configured branch.
+func githubPushWebhook(repos []string, branches map[string]string, secret []byte, onPush func(repo, ref, commit string, installationID int64)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -281,7 +281,8 @@ func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, com
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if push.Deleted || push.Ref != "refs/heads/main" || !containsRepo(repos, push.Repository.FullName) || !commitPattern.MatchString(push.After) {
+		wantRef := "refs/heads/" + branchForRepo(branches, push.Repository.FullName)
+		if push.Deleted || push.Ref != wantRef || !containsRepo(repos, push.Repository.FullName) || !commitPattern.MatchString(push.After) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

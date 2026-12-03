@@ -39,6 +39,8 @@ func TestCLI(t *testing.T) {
 		{name: "reject invalid add repo", args: []string{"add", "not-a-repo"}, wantErr: "repositorio inválido"},
 		{name: "reject invalid env usage", args: []string{"env"}, wantErr: "uso: ctiral env"},
 		{name: "reject invalid volume usage", args: []string{"volume"}, wantErr: "uso: ctiral volume"},
+		{name: "reject invalid branch usage", args: []string{"branch", "owner/repo"}, wantErr: "uso: ctiral branch"},
+		{name: "reject invalid redeploy usage", args: []string{"redeploy"}, wantErr: "uso: ctiral redeploy"},
 		{name: "reject extra projects arg", args: []string{"projects", "extra"}, wantErr: "uso: ctiral projects"},
 		{name: "reject missing remove arg", args: []string{"remove"}, wantErr: "uso: ctiral remove"},
 		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},

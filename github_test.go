@@ -167,7 +167,7 @@ func TestRunAddProjectsAndRemove(t *testing.T) {
 	if err := runProjects(&out); err != nil {
 		t.Fatalf("runProjects() error = %v", err)
 	}
-	if !strings.Contains(out.String(), "markush0f/ctiral\tmarkush0f-ctiral\t9090:80") || !strings.Contains(out.String(), "markush0f/other\tmarkush0f-other\t-") {
+	if !strings.Contains(out.String(), "markush0f/ctiral\tmarkush0f-ctiral\tmain\t9090:80") || !strings.Contains(out.String(), "markush0f/other\tmarkush0f-other\tmain\t-") {
 		t.Fatalf("unexpected projects output:\n%s", out.String())
 	}
 
@@ -252,6 +252,7 @@ func TestGitHubPushWebhook(t *testing.T) {
 		return fmt.Sprintf(`{"ref":%q,"after":%q,"deleted":%t,"repository":{"full_name":%q},"installation":{"id":%d}}`, ref, strings.Repeat("a", 40), deleted, repo, installID)
 	}
 	repos := []string{"owner/app1", "owner/app2"}
+	branches := map[string]string{"owner/app2": "production"}
 	const branch = "refs/heads/main"
 	for _, tc := range []struct {
 		name, event, body string
@@ -259,7 +260,8 @@ func TestGitHubPushWebhook(t *testing.T) {
 		want              int
 	}{
 		{"registered repo 1", "push", payload("owner/app1", branch, false, 555), false, 202},
-		{"registered repo 2", "push", payload("owner/app2", branch, false, 555), false, 202},
+		{"registered repo 2 custom branch", "push", payload("owner/app2", "refs/heads/production", false, 555), false, 202},
+		{"registered repo 2 ignores main", "push", payload("owner/app2", branch, false, 555), false, 204},
 		{"ping", "ping", `{}`, false, 204},
 		{"bad signature", "push", payload("owner/app1", branch, false, 555), true, 401},
 		{"other branch", "push", payload("owner/app1", "refs/heads/dev", false, 555), false, 204},
@@ -271,7 +273,7 @@ func TestGitHubPushWebhook(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			var gotInstall int64
-			handler := githubPushWebhook(repos, secret, func(fullName, ref, commit string, installationID int64) {
+			handler := githubPushWebhook(repos, branches, secret, func(fullName, ref, commit string, installationID int64) {
 				calls++
 				gotInstall = installationID
 			})
@@ -410,6 +412,93 @@ func TestDeployRepoCommit(t *testing.T) {
 			t.Fatalf("expected only build call, got %q", calls)
 		}
 	})
+}
+
+func TestEnvVolumeBranchAndRedeploy(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	if err := saveState(stateFile, appState{
+		AppID:         99,
+		AppSlug:       "ctiral-demo",
+		PrivateKeyPEM: pemKey,
+		WebhookSecret: strings.Repeat("s", 40),
+		Repos:         []string{"markush0f/app1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	if err := runEnv(&out, []string{"set", "markush0f/app1", "DB_URL=postgres://db"}); err != nil {
+		t.Fatalf("env set: %v", err)
+	}
+	if err := runEnv(&out, []string{"set", "markush0f/app1", "BAD=a\nb"}); err == nil {
+		t.Fatal("expected newline env value to fail")
+	}
+	out.Reset()
+	if err := runEnv(&out, []string{"list", "markush0f/app1"}); err != nil || out.String() != "DB_URL\n" {
+		t.Fatalf("env list = (%q, %v), want DB_URL", out.String(), err)
+	}
+
+	out.Reset()
+	if err := runVolume(&out, []string{"add", "markush0f/app1", "appdata:/var/data"}); err != nil {
+		t.Fatalf("volume add: %v", err)
+	}
+	if err := runVolume(&out, []string{"add", "markush0f/app1", "../etc:/data"}); err == nil {
+		t.Fatal("expected traversal volume to fail")
+	}
+	out.Reset()
+	if err := runVolume(&out, []string{"list", "markush0f/app1"}); err != nil || out.String() != "appdata:/var/data\n" {
+		t.Fatalf("volume list = (%q, %v)", out.String(), err)
+	}
+
+	out.Reset()
+	if err := runBranch(&out, []string{"markush0f/app1", "production"}); err != nil {
+		t.Fatalf("branch: %v", err)
+	}
+	if err := runBranch(&out, []string{"markush0f/app1", "../bad"}); err == nil {
+		t.Fatal("expected invalid branch to fail")
+	}
+
+	commit := strings.Repeat("c", 40)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/markush0f/app1/installation":
+			_, _ = w.Write([]byte(`{"id":7}`))
+		case "/app/installations/7/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_redeploy_tok"}`))
+		case "/repos/markush0f/app1/commits/production":
+			_, _ = w.Write([]byte(commit + "\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var gotSHA, gotToken string
+	checkout := func(repo, sha, token, dir string) error {
+		gotSHA, gotToken = sha, token
+		return nil
+	}
+	podman := podmanRunner(func(args ...string) ([]byte, error) {
+		if args[0] == "ps" || args[0] == "images" {
+			return nil, nil
+		}
+		return []byte(strings.Repeat("d", 64) + "\n"), nil
+	})
+	out.Reset()
+	gh := githubClient{apiBase: srv.URL, http: srv.Client()}
+	if err := runRedeploy(&out, []string{"markush0f/app1"}, gh, checkout, podman); err != nil {
+		t.Fatalf("runRedeploy() error = %v", err)
+	}
+	if gotSHA != commit || gotToken != "ghs_redeploy_tok" || !strings.Contains(out.String(), "production @ "+commit[:12]) {
+		t.Fatalf("unexpected redeploy result: sha=%q tok=%q out=%q", gotSHA, gotToken, out.String())
+	}
 }
 
 func TestDeployQueueCoalescesPerRepo(t *testing.T) {

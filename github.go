@@ -35,6 +35,7 @@ const stateFile = ".ctiral.json"
 var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$`)
 var appNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,33}$`)
 var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+var branchPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$`)
 
 type appState struct {
 	AppID         int64                        `json:"app_id,omitempty"`
@@ -44,6 +45,7 @@ type appState struct {
 	PublicURL     string                       `json:"public_url,omitempty"`
 	Repos         []string                     `json:"repos,omitempty"`
 	Ports         map[string]string            `json:"ports,omitempty"`
+	Branches      map[string]string            `json:"branches,omitempty"`
 	Env           map[string]map[string]string `json:"env,omitempty"`
 	Volumes       map[string][]string          `json:"volumes,omitempty"`
 }
@@ -565,7 +567,7 @@ func runProjects(w io.Writer) error {
 		_, err = fmt.Fprintln(w, "No hay proyectos registrados.")
 		return err
 	}
-	if _, err = fmt.Fprintln(w, "REPO\tCONTENEDOR\tPUERTO"); err != nil {
+	if _, err = fmt.Fprintln(w, "REPO\tCONTENEDOR\tRAMA\tPUERTO"); err != nil {
 		return err
 	}
 	for _, repo := range st.Repos {
@@ -573,7 +575,7 @@ func runProjects(w io.Writer) error {
 		if port == "" {
 			port = "-"
 		}
-		if _, err = fmt.Fprintf(w, "%s\t%s\t%s\n", repo, containerNameForRepo(repo), port); err != nil {
+		if _, err = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", repo, containerNameForRepo(repo), branchForRepo(st.Branches, repo), port); err != nil {
 			return err
 		}
 	}
@@ -605,6 +607,7 @@ func runRemove(w io.Writer, args []string) error {
 	}
 	st.Repos = kept
 	delete(st.Ports, key)
+	delete(st.Branches, key)
 	delete(st.Env, key)
 	delete(st.Volumes, key)
 	if err := saveState(stateFile, st); err != nil {
@@ -797,6 +800,152 @@ func runVolume(w io.Writer, args []string) error {
 	default:
 		return errors.New("uso: ctiral volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]")
 	}
+}
+
+func branchForRepo(branches map[string]string, repo string) string {
+	if b := branches[strings.ToLower(repo)]; b != "" {
+		return b
+	}
+	return "main"
+}
+
+func validateBranch(raw string) (string, error) {
+	b := strings.TrimSpace(raw)
+	if !branchPattern.MatchString(b) || strings.Contains(b, "..") || strings.Contains(b, "//") || strings.HasSuffix(b, "/") || strings.HasSuffix(b, ".lock") {
+		return "", errors.New("nombre de rama inválido")
+	}
+	return b, nil
+}
+
+// runBranch configures the target Git branch for automatic and manual deploys of a registered project.
+func runBranch(w io.Writer, args []string) error {
+	if len(args) != 2 {
+		return errors.New("uso: ctiral branch URL_GITHUB RAMA")
+	}
+	repo, err := parseGitHubRepo(args[0])
+	if err != nil {
+		return err
+	}
+	branch, err := validateBranch(args[1])
+	if err != nil {
+		return err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	if st.Branches == nil {
+		st.Branches = make(map[string]string)
+	}
+	st.Branches[strings.ToLower(repo)] = branch
+	if err := saveState(stateFile, st); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Rama de %s configurada a %s\n", repo, branch)
+	return err
+}
+
+func (gh githubClient) repoInstallationID(appID int64, pemKey, repo string) (int64, error) {
+	jwt, err := signAppJWT(appID, pemKey, time.Now())
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequest(http.MethodGet, gh.apiBase+"/repos/"+repo+"/installation", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	res, err := gh.http.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("error buscando instalación en GitHub: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return 0, fmt.Errorf("GitHub devolvió HTTP %d al consultar instalación de %s: %s", res.StatusCode, repo, strings.TrimSpace(string(errBody)))
+	}
+	var inst struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&inst); err != nil {
+		return 0, err
+	}
+	if inst.ID == 0 {
+		return 0, errors.New("no se encontró instalación de la GitHub App para este repositorio")
+	}
+	return inst.ID, nil
+}
+
+func (gh githubClient) branchCommitSHA(token, repo, branch string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, gh.apiBase+"/repos/"+repo+"/commits/"+url.PathEscape(branch), nil)
+	if err != nil {
+		return "", err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Accept", "application/vnd.github.sha")
+	res, err := gh.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("error consultando último commit en GitHub: %w", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub devolvió HTTP %d al consultar rama %s: %s", res.StatusCode, branch, strings.TrimSpace(string(body)))
+	}
+	sha := strings.TrimSpace(string(body))
+	if !commitPattern.MatchString(sha) {
+		return "", errors.New("GitHub devolvió un SHA de commit inválido")
+	}
+	return sha, nil
+}
+
+// runRedeploy fetches the latest commit on the configured branch and deploys without waiting for a Git push.
+func runRedeploy(w io.Writer, args []string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner) error {
+	if len(args) != 1 {
+		return errors.New("uso: ctiral redeploy URL_GITHUB")
+	}
+	repo, err := parseGitHubRepo(args[0])
+	if err != nil {
+		return err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if st.AppID == 0 || st.PrivateKeyPEM == "" {
+		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+	}
+	if !containsRepo(st.Repos, repo) {
+		return fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	branch := branchForRepo(st.Branches, repo)
+	installID, err := gh.repoInstallationID(st.AppID, st.PrivateKeyPEM, repo)
+	if err != nil {
+		return err
+	}
+	token, err := gh.installationToken(st.AppID, st.PrivateKeyPEM, installID)
+	if err != nil {
+		return err
+	}
+	sha, err := gh.branchCommitSHA(token, repo, branch)
+	if err != nil {
+		return err
+	}
+	reuseToken := func(appState, int64) (string, error) { return token, nil }
+	if err := deployRepoCommit(st, repo, sha, installID, reuseToken, checkout, podman); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Proyecto %s desplegado (%s @ %s)\n", repo, branch, sha[:12])
+	return err
 }
 
 func containsRepo(repos []string, target string) bool {
