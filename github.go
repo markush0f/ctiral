@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,15 +34,17 @@ const stateFile = ".ctiral.json"
 
 var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$`)
 var appNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,33}$`)
+var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 type appState struct {
-	AppID         int64             `json:"app_id,omitempty"`
-	AppSlug       string            `json:"app_slug,omitempty"`
-	PrivateKeyPEM string            `json:"private_key_pem,omitempty"`
-	WebhookSecret string            `json:"webhook_secret,omitempty"`
-	PublicURL     string            `json:"public_url,omitempty"`
-	Repos         []string          `json:"repos,omitempty"`
-	Ports         map[string]string `json:"ports,omitempty"`
+	AppID         int64                        `json:"app_id,omitempty"`
+	AppSlug       string                       `json:"app_slug,omitempty"`
+	PrivateKeyPEM string                       `json:"private_key_pem,omitempty"`
+	WebhookSecret string                       `json:"webhook_secret,omitempty"`
+	PublicURL     string                       `json:"public_url,omitempty"`
+	Repos         []string                     `json:"repos,omitempty"`
+	Ports         map[string]string            `json:"ports,omitempty"`
+	Env           map[string]map[string]string `json:"env,omitempty"`
 }
 
 type githubClient struct {
@@ -601,11 +604,92 @@ func runRemove(w io.Writer, args []string) error {
 	}
 	st.Repos = kept
 	delete(st.Ports, key)
+	delete(st.Env, key)
 	if err := saveState(stateFile, st); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(w, "Proyecto %s eliminado\n", repo)
 	return err
+}
+
+// runEnv manages per-project environment variables stored in stateFile (0600).
+func runEnv(w io.Writer, args []string) error {
+	if len(args) < 2 {
+		return errors.New("uso: ctiral env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]")
+	}
+	action := args[0]
+	repo, err := parseGitHubRepo(args[1])
+	if err != nil {
+		return err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+
+	switch action {
+	case "set":
+		if len(args) != 3 {
+			return errors.New("uso: ctiral env set URL_GITHUB CLAVE=VALOR")
+		}
+		k, v, ok := strings.Cut(args[2], "=")
+		if !ok || !envKeyPattern.MatchString(k) || strings.ContainsAny(v, "\r\n\x00") {
+			return errors.New("variable inválida; usa CLAVE=VALOR (sin saltos de línea)")
+		}
+		if st.Env == nil {
+			st.Env = make(map[string]map[string]string)
+		}
+		if st.Env[key] == nil {
+			st.Env[key] = make(map[string]string)
+		}
+		st.Env[key][k] = v
+		if err := saveState(stateFile, st); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "Variable %s guardada en %s\n", k, repo)
+		return err
+	case "unset":
+		if len(args) != 3 || !envKeyPattern.MatchString(args[2]) {
+			return errors.New("uso: ctiral env unset URL_GITHUB CLAVE")
+		}
+		if st.Env[key] != nil {
+			delete(st.Env[key], args[2])
+			if len(st.Env[key]) == 0 {
+				delete(st.Env, key)
+			}
+		}
+		if err := saveState(stateFile, st); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "Variable %s eliminada de %s\n", args[2], repo)
+		return err
+	case "list":
+		if len(args) != 2 {
+			return errors.New("uso: ctiral env list URL_GITHUB")
+		}
+		vars := st.Env[key]
+		if len(vars) == 0 {
+			_, err = fmt.Fprintln(w, "No hay variables configuradas.")
+			return err
+		}
+		keys := make([]string, 0, len(vars))
+		for k := range vars {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if _, err := fmt.Fprintln(w, k); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return errors.New("uso: ctiral env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]")
+	}
 }
 
 func containsRepo(repos []string, target string) bool {

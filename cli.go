@@ -21,6 +21,7 @@ const help = `Uso: ctiral <comando>
   login URL_PUBLICA [NOMBRE_APP]
   repos
   add [URL_GITHUB] [PUERTO_LOCAL:PUERTO_CONTENEDOR]
+  env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]
   projects
   remove URL_GITHUB
   serve
@@ -56,7 +57,7 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 				return err
 			}
 		}
-		out, err = podman.deploy(name, image, host, port)
+		out, err = podman.deploy(name, image, deployOptions{host: host, port: port})
 	case "list":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral list")
@@ -90,6 +91,8 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 			return runAddInteractive(w, os.Stdin, defaultGitHubClient())
 		}
 		return runAdd(w, args[1:])
+	case "env":
+		return runEnv(w, args[1:])
 	case "projects":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral projects")

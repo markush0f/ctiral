@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -45,11 +46,54 @@ func runPodman(args ...string) ([]byte, error) {
 	return out, nil
 }
 
-func (podman podmanRunner) deploy(name, image string, host, port uint64) ([]byte, error) {
+type deployOptions struct {
+	host, port uint64
+	env        map[string]string
+}
+
+func writeTempEnvFile(env map[string]string) (string, error) {
+	f, err := os.CreateTemp("", "ctiral-env-*")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, err := fmt.Fprintf(f, "%s=%s\n", k, env[k]); err != nil {
+			f.Close()
+			os.Remove(path)
+			return "", err
+		}
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func (podman podmanRunner) deploy(name, image string, opts deployOptions) ([]byte, error) {
 	cmd := []string{"run", "--detach", "--name", name, "--label", managedLabel}
-	if host != 0 {
+	if opts.host != 0 {
 		// Bind the published port only to the host's loopback interface.
-		cmd = append(cmd, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", host, port))
+		cmd = append(cmd, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", opts.host, opts.port))
+	}
+	if len(opts.env) > 0 {
+		envFile, err := writeTempEnvFile(opts.env)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(envFile)
+		cmd = append(cmd, "--env-file", envFile)
 	}
 	return podman(append(cmd, "--", image)...)
 }
@@ -88,7 +132,7 @@ func (podman podmanRunner) build(tag, dir string) error {
 }
 
 // redeploy replaces an existing Ctiral-managed container (if any) and starts the new image.
-func (podman podmanRunner) redeploy(name, image string, host, port uint64) ([]byte, error) {
+func (podman podmanRunner) redeploy(name, image string, opts deployOptions) ([]byte, error) {
 	out, err := podman("ps", "--all", "--no-trunc", "--filter", "name=^"+name+"$", "--format", "{{.ID}}")
 	if err != nil {
 		return nil, err
@@ -102,5 +146,5 @@ func (podman podmanRunner) redeploy(name, image string, host, port uint64) ([]by
 			return nil, err
 		}
 	}
-	return podman.deploy(name, image, host, port)
+	return podman.deploy(name, image, opts)
 }

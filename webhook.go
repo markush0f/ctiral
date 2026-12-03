@@ -132,7 +132,11 @@ func deployRepoCommit(st appState, repo, commit string, installationID int64, ge
 	if err := podman.build(image, dir); err != nil {
 		return err
 	}
-	_, err = podman.redeploy(name, image, host, port)
+	_, err = podman.redeploy(name, image, deployOptions{
+		host: host,
+		port: port,
+		env:  st.Env[strings.ToLower(repo)],
+	})
 	return err
 }
 

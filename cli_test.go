@@ -37,6 +37,7 @@ func TestCLI(t *testing.T) {
 		{name: "reject missing login url", args: []string{"login"}, wantErr: "uso: ctiral login"},
 		{name: "reject extra repos arg", args: []string{"repos", "extra"}, wantErr: "uso: ctiral repos"},
 		{name: "reject invalid add repo", args: []string{"add", "not-a-repo"}, wantErr: "repositorio inválido"},
+		{name: "reject invalid env usage", args: []string{"env"}, wantErr: "uso: ctiral env"},
 		{name: "reject extra projects arg", args: []string{"projects", "extra"}, wantErr: "uso: ctiral projects"},
 		{name: "reject missing remove arg", args: []string{"remove"}, wantErr: "uso: ctiral remove"},
 		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},

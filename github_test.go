@@ -310,6 +310,7 @@ func TestDeployRepoCommit(t *testing.T) {
 		AppID: 99,
 		Repos: []string{"markush0f/ctiral"},
 		Ports: map[string]string{"markush0f/ctiral": "8081:80"},
+		Env:   map[string]map[string]string{"markush0f/ctiral": {"API_KEY": "secret"}},
 	}
 	getToken := func(cur appState, installationID int64) (string, error) {
 		if installationID != 555 {
@@ -320,7 +321,7 @@ func TestDeployRepoCommit(t *testing.T) {
 
 	t.Run("replace managed container", func(t *testing.T) {
 		var calls [][]string
-		var checkedDir string
+		var checkedDir, envFilePath, envContents string
 		checkout := func(repo, sha, token, dir string) error {
 			checkedDir = dir
 			if repo != "markush0f/ctiral" || sha != commit || token != "ghs_tok" {
@@ -335,6 +336,18 @@ func TestDeployRepoCommit(t *testing.T) {
 				return []byte(id + "\n"), nil
 			case "container":
 				return []byte(id + " markush0f-ctiral true\n"), nil
+			case "run":
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "--env-file" {
+						envFilePath = args[i+1]
+						data, err := os.ReadFile(envFilePath)
+						if err != nil {
+							t.Fatalf("read env file: %v", err)
+						}
+						envContents = string(data)
+					}
+				}
+				return []byte(id + "\n"), nil
 			default:
 				return []byte(id + "\n"), nil
 			}
@@ -342,12 +355,18 @@ func TestDeployRepoCommit(t *testing.T) {
 		if err := deployRepoCommit(st, "markush0f/ctiral", commit, 555, getToken, checkout, podman); err != nil {
 			t.Fatalf("deployRepoCommit() error = %v", err)
 		}
+		if envContents != "API_KEY=secret\n" {
+			t.Fatalf("env file contents = %q, want %q", envContents, "API_KEY=secret\n")
+		}
+		if _, err := os.Stat(envFilePath); !os.IsNotExist(err) {
+			t.Fatalf("temp env file %q was not removed", envFilePath)
+		}
 		want := [][]string{
 			{"build", "--tag", image, "--", checkedDir},
 			{"ps", "--all", "--no-trunc", "--filter", "name=^markush0f-ctiral$", "--format", "{{.ID}}"},
 			{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "markush0f-ctiral"},
 			{"rm", "--force", id},
-			{"run", "--detach", "--name", "markush0f-ctiral", "--label", managedLabel, "--publish", "127.0.0.1:8081:80", "--", image},
+			{"run", "--detach", "--name", "markush0f-ctiral", "--label", managedLabel, "--publish", "127.0.0.1:8081:80", "--env-file", envFilePath, "--", image},
 		}
 		if !reflect.DeepEqual(calls, want) {
 			t.Fatalf("podman calls = %q, want %q", calls, want)
