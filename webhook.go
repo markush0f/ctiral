@@ -28,14 +28,15 @@ var commitPattern = regexp.MustCompile(`^[a-f0-9]{40}$`)
 type gitCheckoutFunc func(repo, commit, token, dir string) error
 type installTokenFunc func(st appState, installationID int64) (string, error)
 
-// runServer starts the local HTTP webhook listener for all repositories registered in stateFile.
+// runServer starts the local HTTP server for the authenticated REST API and GitHub webhooks.
 func runServer(podman podmanRunner) error {
-	st, err := loadState(stateFile)
+	apiToken, err := ensureAPIToken()
 	if err != nil {
 		return err
 	}
-	if len(st.Repos) == 0 || st.AppID == 0 || len(st.WebhookSecret) < 16 {
-		return errors.New("no hay proyectos registrados; ejecuta `ctiral login URL_PUBLICA` y `ctiral add URL_GITHUB` primero")
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
 	}
 	listener, err := net.Listen("tcp", webhookListen)
 	if err != nil {
@@ -66,6 +67,7 @@ func runServer(podman podmanRunner) error {
 	})
 
 	mux := http.NewServeMux()
+	newAPIServer(apiToken, gh, checkoutGitHubCommit, podman, queue).register(mux)
 	mux.Handle("/webhooks/github", dynamicWebhookHandler(func() (appState, error) {
 		return loadState(stateFile)
 	}, func(fullName, ref, commit string, installationID int64) {
@@ -73,7 +75,10 @@ func runServer(podman podmanRunner) error {
 		queue.enqueue(fullName, commit, installationID)
 	}))
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
-	log.Printf("Escuchando webhooks de %d proyecto(s) (%s) en http://%s/webhooks/github", len(st.Repos), strings.Join(st.Repos, ", "), webhookListen)
+	log.Printf("API disponible en http://%s/api (Bearer token via `ctiral token`)", webhookListen)
+	if len(st.Repos) > 0 {
+		log.Printf("Escuchando webhooks de %d proyecto(s) (%s) en http://%s/webhooks/github", len(st.Repos), strings.Join(st.Repos, ", "), webhookListen)
+	}
 	return srv.Serve(listener)
 }
 

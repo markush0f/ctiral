@@ -54,10 +54,19 @@ Cada servidor crea su propia **GitHub App** en 1 clic mediante el flujo **GitHub
 
    Los contenedores se lanzan con `--restart=unless-stopped`, las variables se inyectan mediante `--env-file` temporal (`0600`) y tras cada despliegue exitoso se limpian las imágenes anteriores del proyecto.
 
-3. Arranca el servidor local en `127.0.0.1:8090` (recarga `.ctiral.json` automáticamente al añadir o eliminar proyectos):
+3. Arranca el servidor local en `127.0.0.1:8090` (sirve webhooks y la API REST, recargando `.ctiral.json` automáticamente):
 
    ```sh
    go run . serve
    ```
 
-Las credenciales y repos registrados se guardan en `.ctiral.json` (permisos `0600`, ignorado por Git). Ejecuta `go test ./...` para verificar los comandos y el flujo de GitHub sin modificar Podman.
+## API HTTP
+
+`ctiral serve` expone la misma lógica de negocio del CLI bajo `/api/*` en `http://127.0.0.1:8090`. Todas las rutas `/api/*` exigen `Authorization: Bearer <TOKEN>` (obtén o genera el token con `go run . token`, guardado en `.ctiral.json` con permisos `0600`):
+
+- **Contenedores**: `GET /api/containers`, `POST /api/containers`, `POST /api/containers/{name}/start`, `POST /api/containers/{name}/stop`, `GET /api/containers/{name}/logs`, `DELETE /api/containers/{name}`.
+- **Proyectos**: `GET /api/projects`, `POST /api/projects`, `DELETE /api/projects/{owner}/{repo}`, `PUT /api/projects/{owner}/{repo}/branch`, `POST /api/projects/{owner}/{repo}/redeploy`.
+- **Entorno y volúmenes**: `GET|PUT /api/projects/{owner}/{repo}/env`, `DELETE /api/projects/{owner}/{repo}/env/{key}`, `GET|POST|DELETE /api/projects/{owner}/{repo}/volumes`.
+- **GitHub**: `GET /api/github/repos`, `POST /api/github/login`.
+
+Las credenciales y repos registrados se guardan en `.ctiral.json` (permisos `0600`, ignorado por Git). Ejecuta `go test ./...` para verificar el CLI, la API y el flujo de GitHub sin modificar Podman.

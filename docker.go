@@ -106,6 +106,37 @@ func (podman podmanRunner) list() ([]byte, error) {
 	return podman("ps", "--all", "--filter", "label="+managedLabel, "--format", `table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}`)
 }
 
+type containerInfo struct {
+	Name   string `json:"name"`
+	Image  string `json:"image"`
+	Status string `json:"status"`
+	Ports  string `json:"ports"`
+}
+
+func (podman podmanRunner) listContainers() ([]containerInfo, error) {
+	out, err := podman("ps", "--all", "--filter", "label="+managedLabel, "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}")
+	if err != nil {
+		return nil, err
+	}
+	containers := []containerInfo{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		for len(parts) < 4 {
+			parts = append(parts, "")
+		}
+		containers = append(containers, containerInfo{
+			Name:   parts[0],
+			Image:  parts[1],
+			Status: parts[2],
+			Ports:  parts[3],
+		})
+	}
+	return containers, nil
+}
+
 // inspectManaged verifies the container is managed by Ctiral and returns its full 64-char ID.
 func (podman podmanRunner) inspectManaged(name string) (string, error) {
 	out, err := podman("container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "`+managedKey+`"}}`, "--", name)

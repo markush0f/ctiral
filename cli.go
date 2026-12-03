@@ -27,6 +27,7 @@ const help = `Uso: ctiral <comando>
   redeploy URL_GITHUB
   projects
   remove URL_GITHUB
+  token
   serve
   --help
 `
@@ -109,6 +110,16 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 		return runProjects(w)
 	case "remove":
 		return runRemove(w, args[1:])
+	case "token":
+		if len(args) != 1 {
+			return errors.New("uso: ctiral token")
+		}
+		tok, err := ensureAPIToken()
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(w, tok)
+		return err
 	case "serve":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral serve")

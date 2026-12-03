@@ -43,6 +43,7 @@ func TestCLI(t *testing.T) {
 		{name: "reject invalid redeploy usage", args: []string{"redeploy"}, wantErr: "uso: ctiral redeploy"},
 		{name: "reject extra projects arg", args: []string{"projects", "extra"}, wantErr: "uso: ctiral projects"},
 		{name: "reject missing remove arg", args: []string{"remove"}, wantErr: "uso: ctiral remove"},
+		{name: "reject extra token arg", args: []string{"token", "extra"}, wantErr: "uso: ctiral token"},
 		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

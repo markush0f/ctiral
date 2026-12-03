@@ -32,6 +32,8 @@ import (
 
 const stateFile = ".ctiral.json"
 
+var stateMu sync.Mutex
+
 var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$`)
 var appNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,33}$`)
 var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
@@ -43,6 +45,7 @@ type appState struct {
 	PrivateKeyPEM string                       `json:"private_key_pem,omitempty"`
 	WebhookSecret string                       `json:"webhook_secret,omitempty"`
 	PublicURL     string                       `json:"public_url,omitempty"`
+	APIToken      string                       `json:"api_token,omitempty"`
 	Repos         []string                     `json:"repos,omitempty"`
 	Ports         map[string]string            `json:"ports,omitempty"`
 	Branches      map[string]string            `json:"branches,omitempty"`
@@ -101,6 +104,28 @@ func saveState(path string, st appState) error {
 		return closeErr
 	}
 	return os.Rename(file.Name(), path)
+}
+
+// ensureAPIToken returns the existing API bearer token or generates and persists a new 256-bit token.
+func ensureAPIToken() (string, error) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", err
+	}
+	if len(st.APIToken) >= 32 {
+		return st.APIToken, nil
+	}
+	tok, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	st.APIToken = tok
+	if err := saveState(stateFile, st); err != nil {
+		return "", err
+	}
+	return tok, nil
 }
 
 // parseGitHubRepo accepts OWNER/REPO or https://github.com/OWNER/REPO[.git].
@@ -438,15 +463,23 @@ func (gh githubClient) listAccessibleRepos(appID int64, pemKey string) ([]string
 	return repos, nil
 }
 
-func runRepos(w io.Writer, gh githubClient) error {
+func listGitHubRepos(gh githubClient) ([]string, []string, error) {
 	st, err := loadState(stateFile)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if st.AppID == 0 || st.PrivateKeyPEM == "" {
-		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+		return nil, nil, errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
 	}
 	repos, err := gh.listAccessibleRepos(st.AppID, st.PrivateKeyPEM)
+	if err != nil {
+		return nil, nil, err
+	}
+	return repos, st.Repos, nil
+}
+
+func runRepos(w io.Writer, gh githubClient) error {
+	repos, registered, err := listGitHubRepos(gh)
 	if err != nil {
 		return err
 	}
@@ -456,7 +489,7 @@ func runRepos(w io.Writer, gh githubClient) error {
 	}
 	for _, repo := range repos {
 		mark := ""
-		if containsRepo(st.Repos, repo) {
+		if containsRepo(registered, repo) {
 			mark = " [registrado]"
 		}
 		if _, err := fmt.Fprintf(w, "%s%s\n", repo, mark); err != nil {
@@ -513,28 +546,59 @@ func runAddInteractive(w io.Writer, r io.Reader, gh githubClient) error {
 	return runAdd(w, addArgs)
 }
 
-// runAdd registers a GitHub repository (and optional port mapping) in stateFile.
-func runAdd(w io.Writer, args []string) error {
-	if len(args) < 1 || len(args) > 2 {
-		return errors.New("uso: ctiral add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]")
-	}
-	repo, err := parseGitHubRepo(args[0])
-	if err != nil {
-		return err
-	}
-	portMapping := ""
-	if len(args) == 2 {
-		if _, _, err := parsePortMapping(args[1]); err != nil {
-			return err
-		}
-		portMapping = args[1]
-	}
+type projectInfo struct {
+	Repo      string   `json:"repo"`
+	Container string   `json:"container"`
+	Branch    string   `json:"branch"`
+	Port      string   `json:"port,omitempty"`
+	EnvKeys   []string `json:"env_keys,omitempty"`
+	Volumes   []string `json:"volumes,omitempty"`
+}
+
+func listProjects() ([]projectInfo, error) {
 	st, err := loadState(stateFile)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	projects := make([]projectInfo, 0, len(st.Repos))
+	for _, repo := range st.Repos {
+		key := strings.ToLower(repo)
+		var envKeys []string
+		for k := range st.Env[key] {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+		projects = append(projects, projectInfo{
+			Repo:      repo,
+			Container: containerNameForRepo(repo),
+			Branch:    branchForRepo(st.Branches, repo),
+			Port:      st.Ports[key],
+			EnvKeys:   envKeys,
+			Volumes:   append([]string(nil), st.Volumes[key]...),
+		})
+	}
+	return projects, nil
+}
+
+func addProject(rawRepo, rawPort string) (string, string, bool, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return "", "", false, err
+	}
+	portMapping := strings.TrimSpace(rawPort)
+	if portMapping != "" {
+		if _, _, err := parsePortMapping(portMapping); err != nil {
+			return "", "", false, err
+		}
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", "", false, err
 	}
 	if st.AppID == 0 || st.WebhookSecret == "" {
-		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+		return "", "", false, errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
 	}
 	key := strings.ToLower(repo)
 	alreadyAdded := containsRepo(st.Repos, repo)
@@ -548,55 +612,69 @@ func runAdd(w io.Writer, args []string) error {
 		st.Ports[key] = portMapping
 	}
 	if err := saveState(stateFile, st); err != nil {
+		return "", "", false, err
+	}
+	return repo, st.AppSlug, alreadyAdded, nil
+}
+
+// runAdd registers a GitHub repository (and optional port mapping) in stateFile.
+func runAdd(w io.Writer, args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("uso: ctiral add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]")
+	}
+	rawPort := ""
+	if len(args) == 2 {
+		rawPort = args[1]
+	}
+	repo, appSlug, alreadyAdded, err := addProject(args[0], rawPort)
+	if err != nil {
 		return err
 	}
 	if alreadyAdded {
 		_, err = fmt.Fprintf(w, "Proyecto %s actualizado\n", repo)
 		return err
 	}
-	_, err = fmt.Fprintf(w, "Proyecto %s registrado (asegúrate de tener instalada la GitHub App %q en ese repositorio)\n", repo, st.AppSlug)
+	_, err = fmt.Fprintf(w, "Proyecto %s registrado (asegúrate de tener instalada la GitHub App %q en ese repositorio)\n", repo, appSlug)
 	return err
 }
 
 func runProjects(w io.Writer) error {
-	st, err := loadState(stateFile)
+	projects, err := listProjects()
 	if err != nil {
 		return err
 	}
-	if len(st.Repos) == 0 {
+	if len(projects) == 0 {
 		_, err = fmt.Fprintln(w, "No hay proyectos registrados.")
 		return err
 	}
 	if _, err = fmt.Fprintln(w, "REPO\tCONTENEDOR\tRAMA\tPUERTO"); err != nil {
 		return err
 	}
-	for _, repo := range st.Repos {
-		port := st.Ports[strings.ToLower(repo)]
+	for _, p := range projects {
+		port := p.Port
 		if port == "" {
 			port = "-"
 		}
-		if _, err = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", repo, containerNameForRepo(repo), branchForRepo(st.Branches, repo), port); err != nil {
+		if _, err = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Repo, p.Container, p.Branch, port); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// runRemove unregisters a repository from stateFile.
-func runRemove(w io.Writer, args []string) error {
-	if len(args) != 1 {
-		return errors.New("uso: ctiral remove URL_GITHUB")
-	}
-	repo, err := parseGitHubRepo(args[0])
+func removeProject(rawRepo string) (string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
 	if err != nil {
-		return err
+		return "", err
 	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
 	st, err := loadState(stateFile)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !containsRepo(st.Repos, repo) {
-		return fmt.Errorf("el proyecto %s no está registrado", repo)
+		return "", fmt.Errorf("el proyecto %s no está registrado", repo)
 	}
 	key := strings.ToLower(repo)
 	kept := make([]string, 0, len(st.Repos)-1)
@@ -611,10 +689,98 @@ func runRemove(w io.Writer, args []string) error {
 	delete(st.Env, key)
 	delete(st.Volumes, key)
 	if err := saveState(stateFile, st); err != nil {
+		return "", err
+	}
+	return repo, nil
+}
+
+// runRemove unregisters a repository from stateFile.
+func runRemove(w io.Writer, args []string) error {
+	if len(args) != 1 {
+		return errors.New("uso: ctiral remove URL_GITHUB")
+	}
+	repo, err := removeProject(args[0])
+	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(w, "Proyecto %s eliminado\n", repo)
 	return err
+}
+
+func setProjectEnv(rawRepo, envKey, envVal string) (string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return "", err
+	}
+	if !envKeyPattern.MatchString(envKey) || strings.ContainsAny(envVal, "\r\n\x00") {
+		return "", errors.New("variable inválida; usa CLAVE=VALOR (sin saltos de línea)")
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return "", fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+	if st.Env == nil {
+		st.Env = make(map[string]map[string]string)
+	}
+	if st.Env[key] == nil {
+		st.Env[key] = make(map[string]string)
+	}
+	st.Env[key][envKey] = envVal
+	return repo, saveState(stateFile, st)
+}
+
+func unsetProjectEnv(rawRepo, envKey string) (string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return "", err
+	}
+	if !envKeyPattern.MatchString(envKey) {
+		return "", errors.New("clave de variable inválida")
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return "", fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+	if st.Env[key] != nil {
+		delete(st.Env[key], envKey)
+		if len(st.Env[key]) == 0 {
+			delete(st.Env, key)
+		}
+	}
+	return repo, saveState(stateFile, st)
+}
+
+func listProjectEnvKeys(rawRepo string) ([]string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return nil, err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return nil, err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return nil, fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	vars := st.Env[strings.ToLower(repo)]
+	keys := make([]string, 0, len(vars))
+	for k := range vars {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, nil
 }
 
 // runEnv manages per-project environment variables stored in stateFile (0600).
@@ -622,52 +788,27 @@ func runEnv(w io.Writer, args []string) error {
 	if len(args) < 2 {
 		return errors.New("uso: ctiral env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]")
 	}
-	action := args[0]
-	repo, err := parseGitHubRepo(args[1])
-	if err != nil {
-		return err
-	}
-	st, err := loadState(stateFile)
-	if err != nil {
-		return err
-	}
-	if !containsRepo(st.Repos, repo) {
-		return fmt.Errorf("el proyecto %s no está registrado", repo)
-	}
-	key := strings.ToLower(repo)
-
-	switch action {
+	switch args[0] {
 	case "set":
 		if len(args) != 3 {
 			return errors.New("uso: ctiral env set URL_GITHUB CLAVE=VALOR")
 		}
 		k, v, ok := strings.Cut(args[2], "=")
-		if !ok || !envKeyPattern.MatchString(k) || strings.ContainsAny(v, "\r\n\x00") {
+		if !ok {
 			return errors.New("variable inválida; usa CLAVE=VALOR (sin saltos de línea)")
 		}
-		if st.Env == nil {
-			st.Env = make(map[string]map[string]string)
-		}
-		if st.Env[key] == nil {
-			st.Env[key] = make(map[string]string)
-		}
-		st.Env[key][k] = v
-		if err := saveState(stateFile, st); err != nil {
+		repo, err := setProjectEnv(args[1], k, v)
+		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(w, "Variable %s guardada en %s\n", k, repo)
 		return err
 	case "unset":
-		if len(args) != 3 || !envKeyPattern.MatchString(args[2]) {
+		if len(args) != 3 {
 			return errors.New("uso: ctiral env unset URL_GITHUB CLAVE")
 		}
-		if st.Env[key] != nil {
-			delete(st.Env[key], args[2])
-			if len(st.Env[key]) == 0 {
-				delete(st.Env, key)
-			}
-		}
-		if err := saveState(stateFile, st); err != nil {
+		repo, err := unsetProjectEnv(args[1], args[2])
+		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(w, "Variable %s eliminada de %s\n", args[2], repo)
@@ -676,16 +817,14 @@ func runEnv(w io.Writer, args []string) error {
 		if len(args) != 2 {
 			return errors.New("uso: ctiral env list URL_GITHUB")
 		}
-		vars := st.Env[key]
-		if len(vars) == 0 {
+		keys, err := listProjectEnvKeys(args[1])
+		if err != nil {
+			return err
+		}
+		if len(keys) == 0 {
 			_, err = fmt.Fprintln(w, "No hay variables configuradas.")
 			return err
 		}
-		keys := make([]string, 0, len(vars))
-		for k := range vars {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
 		for _, k := range keys {
 			if _, err := fmt.Fprintln(w, k); err != nil {
 				return err
@@ -712,45 +851,104 @@ func parseVolumeMapping(raw string) (string, error) {
 	return src + ":" + dst, nil
 }
 
+func addProjectVolume(rawRepo, rawVol string) (string, string, bool, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return "", "", false, err
+	}
+	vol, err := parseVolumeMapping(rawVol)
+	if err != nil {
+		return "", "", false, err
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", "", false, err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return "", "", false, fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+	for _, existing := range st.Volumes[key] {
+		if existing == vol {
+			return repo, vol, true, nil
+		}
+	}
+	if st.Volumes == nil {
+		st.Volumes = make(map[string][]string)
+	}
+	st.Volumes[key] = append(st.Volumes[key], vol)
+	return repo, vol, false, saveState(stateFile, st)
+}
+
+func removeProjectVolume(rawRepo, rawVol string) (string, string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return "", "", err
+	}
+	target := strings.TrimSpace(rawVol)
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st, err := loadState(stateFile)
+	if err != nil {
+		return "", "", err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return "", "", fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+	kept := make([]string, 0, len(st.Volumes[key]))
+	removed := false
+	for _, v := range st.Volumes[key] {
+		if v == target {
+			removed = true
+			continue
+		}
+		kept = append(kept, v)
+	}
+	if !removed {
+		return "", "", fmt.Errorf("el volumen %s no está configurado en %s", target, repo)
+	}
+	if len(kept) == 0 {
+		delete(st.Volumes, key)
+	} else {
+		st.Volumes[key] = kept
+	}
+	return repo, target, saveState(stateFile, st)
+}
+
+func listProjectVolumes(rawRepo string) ([]string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return nil, err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return nil, err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return nil, fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	return append([]string{}, st.Volumes[strings.ToLower(repo)]...), nil
+}
+
 // runVolume manages persistent volumes per registered project.
 func runVolume(w io.Writer, args []string) error {
 	if len(args) < 2 {
 		return errors.New("uso: ctiral volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]")
 	}
-	action := args[0]
-	repo, err := parseGitHubRepo(args[1])
-	if err != nil {
-		return err
-	}
-	st, err := loadState(stateFile)
-	if err != nil {
-		return err
-	}
-	if !containsRepo(st.Repos, repo) {
-		return fmt.Errorf("el proyecto %s no está registrado", repo)
-	}
-	key := strings.ToLower(repo)
-
-	switch action {
+	switch args[0] {
 	case "add":
 		if len(args) != 3 {
 			return errors.New("uso: ctiral volume add URL_GITHUB ORIGEN:DESTINO")
 		}
-		vol, err := parseVolumeMapping(args[2])
+		repo, vol, existed, err := addProjectVolume(args[1], args[2])
 		if err != nil {
 			return err
 		}
-		for _, existing := range st.Volumes[key] {
-			if existing == vol {
-				_, err = fmt.Fprintf(w, "Volumen %s ya configurado en %s\n", vol, repo)
-				return err
-			}
-		}
-		if st.Volumes == nil {
-			st.Volumes = make(map[string][]string)
-		}
-		st.Volumes[key] = append(st.Volumes[key], vol)
-		if err := saveState(stateFile, st); err != nil {
+		if existed {
+			_, err = fmt.Fprintf(w, "Volumen %s ya configurado en %s\n", vol, repo)
 			return err
 		}
 		_, err = fmt.Fprintf(w, "Volumen %s guardado en %s\n", vol, repo)
@@ -759,25 +957,8 @@ func runVolume(w io.Writer, args []string) error {
 		if len(args) != 3 {
 			return errors.New("uso: ctiral volume remove URL_GITHUB ORIGEN:DESTINO")
 		}
-		target := strings.TrimSpace(args[2])
-		kept := make([]string, 0, len(st.Volumes[key]))
-		removed := false
-		for _, v := range st.Volumes[key] {
-			if v == target {
-				removed = true
-				continue
-			}
-			kept = append(kept, v)
-		}
-		if !removed {
-			return fmt.Errorf("el volumen %s no está configurado en %s", target, repo)
-		}
-		if len(kept) == 0 {
-			delete(st.Volumes, key)
-		} else {
-			st.Volumes[key] = kept
-		}
-		if err := saveState(stateFile, st); err != nil {
+		repo, target, err := removeProjectVolume(args[1], args[2])
+		if err != nil {
 			return err
 		}
 		_, err = fmt.Fprintf(w, "Volumen %s eliminado de %s\n", target, repo)
@@ -786,7 +967,10 @@ func runVolume(w io.Writer, args []string) error {
 		if len(args) != 2 {
 			return errors.New("uso: ctiral volume list URL_GITHUB")
 		}
-		vols := st.Volumes[key]
+		vols, err := listProjectVolumes(args[1])
+		if err != nil {
+			return err
+		}
 		if len(vols) == 0 {
 			_, err = fmt.Fprintln(w, "No hay volúmenes configurados.")
 			return err
@@ -817,31 +1001,38 @@ func validateBranch(raw string) (string, error) {
 	return b, nil
 }
 
-// runBranch configures the target Git branch for automatic and manual deploys of a registered project.
-func runBranch(w io.Writer, args []string) error {
-	if len(args) != 2 {
-		return errors.New("uso: ctiral branch URL_GITHUB RAMA")
-	}
-	repo, err := parseGitHubRepo(args[0])
+func setProjectBranch(rawRepo, rawBranch string) (string, string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	branch, err := validateBranch(args[1])
+	branch, err := validateBranch(rawBranch)
 	if err != nil {
-		return err
+		return "", "", err
 	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
 	st, err := loadState(stateFile)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if !containsRepo(st.Repos, repo) {
-		return fmt.Errorf("el proyecto %s no está registrado", repo)
+		return "", "", fmt.Errorf("el proyecto %s no está registrado", repo)
 	}
 	if st.Branches == nil {
 		st.Branches = make(map[string]string)
 	}
 	st.Branches[strings.ToLower(repo)] = branch
-	if err := saveState(stateFile, st); err != nil {
+	return repo, branch, saveState(stateFile, st)
+}
+
+// runBranch configures the target Git branch for automatic and manual deploys of a registered project.
+func runBranch(w io.Writer, args []string) error {
+	if len(args) != 2 {
+		return errors.New("uso: ctiral branch URL_GITHUB RAMA")
+	}
+	repo, branch, err := setProjectBranch(args[0], args[1])
+	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(w, "Rama de %s configurada a %s\n", repo, branch)
@@ -908,40 +1099,56 @@ func (gh githubClient) branchCommitSHA(token, repo, branch string) (string, erro
 	return sha, nil
 }
 
+func resolveProjectCommit(rawRepo string, gh githubClient) (appState, string, string, int64, string, string, error) {
+	repo, err := parseGitHubRepo(rawRepo)
+	if err != nil {
+		return appState{}, "", "", 0, "", "", err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return appState{}, "", "", 0, "", "", err
+	}
+	if st.AppID == 0 || st.PrivateKeyPEM == "" {
+		return appState{}, "", "", 0, "", "", errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+	}
+	if !containsRepo(st.Repos, repo) {
+		return appState{}, "", "", 0, "", "", fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	branch := branchForRepo(st.Branches, repo)
+	installID, err := gh.repoInstallationID(st.AppID, st.PrivateKeyPEM, repo)
+	if err != nil {
+		return appState{}, "", "", 0, "", "", err
+	}
+	token, err := gh.installationToken(st.AppID, st.PrivateKeyPEM, installID)
+	if err != nil {
+		return appState{}, "", "", 0, "", "", err
+	}
+	sha, err := gh.branchCommitSHA(token, repo, branch)
+	if err != nil {
+		return appState{}, "", "", 0, "", "", err
+	}
+	return st, repo, branch, installID, token, sha, nil
+}
+
+func redeployProject(rawRepo string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner) (string, string, string, error) {
+	st, repo, branch, installID, token, sha, err := resolveProjectCommit(rawRepo, gh)
+	if err != nil {
+		return "", "", "", err
+	}
+	reuseToken := func(appState, int64) (string, error) { return token, nil }
+	if err := deployRepoCommit(st, repo, sha, installID, reuseToken, checkout, podman); err != nil {
+		return "", "", "", err
+	}
+	return repo, branch, sha, nil
+}
+
 // runRedeploy fetches the latest commit on the configured branch and deploys without waiting for a Git push.
 func runRedeploy(w io.Writer, args []string, gh githubClient, checkout gitCheckoutFunc, podman podmanRunner) error {
 	if len(args) != 1 {
 		return errors.New("uso: ctiral redeploy URL_GITHUB")
 	}
-	repo, err := parseGitHubRepo(args[0])
+	repo, branch, sha, err := redeployProject(args[0], gh, checkout, podman)
 	if err != nil {
-		return err
-	}
-	st, err := loadState(stateFile)
-	if err != nil {
-		return err
-	}
-	if st.AppID == 0 || st.PrivateKeyPEM == "" {
-		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
-	}
-	if !containsRepo(st.Repos, repo) {
-		return fmt.Errorf("el proyecto %s no está registrado", repo)
-	}
-	branch := branchForRepo(st.Branches, repo)
-	installID, err := gh.repoInstallationID(st.AppID, st.PrivateKeyPEM, repo)
-	if err != nil {
-		return err
-	}
-	token, err := gh.installationToken(st.AppID, st.PrivateKeyPEM, installID)
-	if err != nil {
-		return err
-	}
-	sha, err := gh.branchCommitSHA(token, repo, branch)
-	if err != nil {
-		return err
-	}
-	reuseToken := func(appState, int64) (string, error) { return token, nil }
-	if err := deployRepoCommit(st, repo, sha, installID, reuseToken, checkout, podman); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(w, "Proyecto %s desplegado (%s @ %s)\n", repo, branch, sha[:12])
