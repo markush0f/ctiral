@@ -31,10 +31,6 @@ export interface GitHubRepoItem {
   registered: boolean;
 }
 
-export interface ApiConfig {
-  baseUrl: string;
-}
-
 export interface AuthMe {
   authenticated: boolean;
   username?: string;
@@ -49,28 +45,72 @@ export class ApiError extends Error {
   }
 }
 
-const STORAGE_KEY = "ctiral_panel_base_url";
+const STORAGE_KEY = "ctiral_panel_base_url:v1";
+const LEGACY_STORAGE_KEY = "ctiral_panel_base_url";
+let cachedBaseUrl: string | null = null;
 
-export function loadConfig(): ApiConfig {
+// Hoisted formatter avoids recreating Intl.DateTimeFormat on every table row render.
+const dateFormatter = new Intl.DateTimeFormat("es-ES", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+export function formatDate(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return dateFormatter.format(d);
+}
+
+export function statusClass(status: string): string {
+  const s = status.toLowerCase();
+  if (s === "ok" || s.startsWith("up")) {
+    return "bg-emerald-500/15 text-emerald-300 border-emerald-500/30";
+  }
+  if (s === "failed" || s.startsWith("exited")) {
+    return "bg-rose-500/15 text-rose-300 border-rose-500/30";
+  }
+  if (s === "running" || s === "queued") {
+    return "bg-amber-500/15 text-amber-300 border-amber-500/30";
+  }
+  return "bg-slate-500/15 text-slate-300 border-slate-500/30";
+}
+
+export function loadBaseUrl(): string {
+  if (cachedBaseUrl !== null) return cachedBaseUrl;
+  if (typeof window === "undefined") return "";
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return { baseUrl: raw ? raw.trim().replace(/\/+$/, "") : "" };
+    const raw = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+    cachedBaseUrl = raw ? raw.trim().replace(/\/+$/, "") : "";
+    return cachedBaseUrl;
   } catch {
-    return { baseUrl: "" };
+    cachedBaseUrl = "";
+    return "";
   }
 }
 
-export function saveConfig(cfg: ApiConfig): void {
-  const clean = cfg.baseUrl.trim().replace(/\/+$/, "");
-  if (clean) {
-    localStorage.setItem(STORAGE_KEY, clean);
-  } else {
-    localStorage.removeItem(STORAGE_KEY);
+export function saveBaseUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  cachedBaseUrl = clean;
+  if (typeof window === "undefined") return clean;
+  try {
+    if (clean) {
+      localStorage.setItem(STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota/privacy errors
   }
+  return clean;
 }
 
-export function createApiClient(cfg: ApiConfig) {
-  const base = cfg.baseUrl.trim().replace(/\/+$/, "");
+export function createApiClient(baseUrl: string) {
+  const base = baseUrl.trim().replace(/\/+$/, "");
 
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {};
@@ -182,3 +222,5 @@ export function createApiClient(cfg: ApiConfig) {
       request<{ app_name: string; setup_url: string }>("POST", "/api/github/login", { public_url, app_name }),
   };
 }
+
+export type ApiClient = ReturnType<typeof createApiClient>;

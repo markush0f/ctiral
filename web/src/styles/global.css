@@ -34,3 +34,8 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+.cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 52px;
+}
