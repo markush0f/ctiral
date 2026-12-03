@@ -133,13 +133,16 @@ func deployRepoCommit(st appState, repo, commit string, installationID int64, ge
 		return err
 	}
 	key := strings.ToLower(repo)
-	_, err = podman.redeploy(name, image, deployOptions{
+	if _, err = podman.redeploy(name, image, deployOptions{
 		host:    host,
 		port:    port,
 		env:     st.Env[key],
 		volumes: st.Volumes[key],
-	})
-	return err
+	}); err != nil {
+		return err
+	}
+	podman.pruneOldImages(name, image)
+	return nil
 }
 
 // checkoutGitHubCommit fetches a single commit into dir using Git HTTP header auth so the token stays out of CLI args and disk.

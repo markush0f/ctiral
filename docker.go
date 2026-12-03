@@ -152,3 +152,18 @@ func (podman podmanRunner) redeploy(name, image string, opts deployOptions) ([]b
 	}
 	return podman.deploy(name, image, opts)
 }
+
+// pruneOldImages removes older ctiral-<name>:* images after a successful redeploy, keeping keepImage.
+func (podman podmanRunner) pruneOldImages(name, keepImage string) {
+	out, err := podman("images", "--filter", "reference=ctiral-"+name, "--format", "{{.Repository}}:{{.Tag}}")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		ref := strings.TrimSpace(line)
+		if ref == "" || strings.Contains(ref, "<none>") || strings.TrimPrefix(ref, "localhost/") == keepImage {
+			continue
+		}
+		_, _ = podman("rmi", ref)
+	}
+}

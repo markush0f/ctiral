@@ -349,6 +349,8 @@ func TestDeployRepoCommit(t *testing.T) {
 					}
 				}
 				return []byte(id + "\n"), nil
+			case "images":
+				return []byte("localhost/" + image + "\nlocalhost/ctiral-markush0f-ctiral:000000000000\n"), nil
 			default:
 				return []byte(id + "\n"), nil
 			}
@@ -368,6 +370,8 @@ func TestDeployRepoCommit(t *testing.T) {
 			{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "markush0f-ctiral"},
 			{"rm", "--force", id},
 			{"run", "--detach", "--restart=unless-stopped", "--name", "markush0f-ctiral", "--label", managedLabel, "--publish", "127.0.0.1:8081:80", "--volume", "ctiral-data:/data", "--env-file", envFilePath, "--", image},
+			{"images", "--filter", "reference=ctiral-markush0f-ctiral", "--format", "{{.Repository}}:{{.Tag}}"},
+			{"rmi", "localhost/ctiral-markush0f-ctiral:000000000000"},
 		}
 		if !reflect.DeepEqual(calls, want) {
 			t.Fatalf("podman calls = %q, want %q", calls, want)
