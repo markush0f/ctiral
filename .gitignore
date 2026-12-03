@@ -4,3 +4,6 @@
 /.ctiral.db
 /.ctiral.db-*
 /.env
+/web/node_modules
+/web/dist
+/web/.astro
