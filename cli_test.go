@@ -44,6 +44,7 @@ func TestCLI(t *testing.T) {
 		{name: "reject extra history arg", args: []string{"history", "a", "b"}, wantErr: "uso: ctiral history"},
 		{name: "reject extra projects arg", args: []string{"projects", "extra"}, wantErr: "uso: ctiral projects"},
 		{name: "reject missing remove arg", args: []string{"remove"}, wantErr: "uso: ctiral remove"},
+		{name: "reject extra set-password arg", args: []string{"set-password", "a", "b"}, wantErr: "uso: ctiral set-password"},
 		{name: "reject extra token arg", args: []string{"token", "extra"}, wantErr: "uso: ctiral token"},
 		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},
 	} {

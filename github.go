@@ -46,6 +46,8 @@ type appState struct {
 	WebhookSecret string                       `json:"webhook_secret,omitempty"`
 	PublicURL     string                       `json:"public_url,omitempty"`
 	APIToken      string                       `json:"api_token,omitempty"`
+	AdminUser     string                       `json:"admin_user,omitempty"`
+	AdminPassHash string                       `json:"admin_pass_hash,omitempty"`
 	Repos         []string                     `json:"repos,omitempty"`
 	Ports         map[string]string            `json:"ports,omitempty"`
 	Branches      map[string]string            `json:"branches,omitempty"`

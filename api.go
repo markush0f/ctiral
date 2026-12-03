@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type apiServer struct {
@@ -18,6 +20,10 @@ type apiServer struct {
 	podman   podmanRunner
 	queue    *deployQueue
 	store    *deployStore
+
+	limiter   *loginLimiter
+	revokedMu sync.Mutex
+	revoked   map[string]time.Time
 
 	setupMu sync.RWMutex
 	setup   http.Handler
@@ -31,6 +37,8 @@ func newAPIServer(token string, gh githubClient, checkout gitCheckoutFunc, podma
 		podman:   podman,
 		queue:    queue,
 		store:    store,
+		limiter:  newLoginLimiter(),
+		revoked:  make(map[string]time.Time),
 	}
 }
 
@@ -75,18 +83,158 @@ func (a *apiServer) register(mux *http.ServeMux) {
 	api.HandleFunc("GET /api/projects/{owner}/{repo}/deploys", a.handleProjectDeploys)
 	api.HandleFunc("GET /api/deploys", a.handleAllDeploys)
 
-	mux.Handle("/api/", a.requireAuth(api))
+	mux.Handle("/api/", a.withCORS(a.requireAuth(api)))
+	mux.Handle("POST /api/auth/login", a.withCORS(http.HandlerFunc(a.handleAuthLogin)))
+	mux.Handle("POST /api/auth/logout", a.withCORS(http.HandlerFunc(a.handleAuthLogout)))
+	mux.Handle("GET /api/auth/me", a.withCORS(http.HandlerFunc(a.handleAuthMe)))
+	mux.Handle("OPTIONS /api/auth/", a.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
+}
+
+func (a *apiServer) withCORS(next http.Handler) http.Handler {
+	corsOrigin := strings.TrimSpace(os.Getenv("CTIRAL_CORS_ORIGIN"))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if corsOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Vary", "Origin")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *apiServer) authenticateRequest(r *http.Request) (string, bool) {
+	if got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && len(a.token) > 0 && hmac.Equal([]byte(got), a.token) {
+		return "api-token", true
+	}
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return "", false
+	}
+	now := time.Now()
+	user, _, ok := verifySessionToken(a.token, cookie.Value, now)
+	if !ok {
+		return "", false
+	}
+	a.revokedMu.Lock()
+	_, isRevoked := a.revoked[cookie.Value]
+	a.revokedMu.Unlock()
+	if isRevoked {
+		return "", false
+	}
+	return user, true
 }
 
 func (a *apiServer) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || len(a.token) == 0 || !hmac.Equal([]byte(got), a.token) {
+		if _, ok := a.authenticateRequest(r); !ok {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeJSONError(w, http.StatusUnauthorized, "no autorizado")
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *apiServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	now := time.Now()
+	if !a.limiter.allow(ip, now) {
+		writeJSONError(w, http.StatusTooManyRequests, "demasiados intentos fallidos; espera unos minutos")
+		return
+	}
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if st.AdminUser == "" || st.AdminPassHash == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "no hay usuario admin configurado; ejecuta `ctiral set-password` en el servidor")
+		return
+	}
+	userOK := hmac.Equal([]byte(strings.TrimSpace(body.Username)), []byte(st.AdminUser))
+	passOK := verifyPassword(st.AdminPassHash, body.Password)
+	if !userOK || !passOK {
+		a.limiter.recordFailure(ip, now)
+		writeJSONError(w, http.StatusUnauthorized, "usuario o contraseña incorrectos")
+		return
+	}
+	a.limiter.reset(ip)
+
+	exp := now.Add(sessionTTL)
+	tok, err := signSessionToken(a.token, st.AdminUser, exp)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "username": st.AdminUser})
+}
+
+func (a *apiServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		now := time.Now()
+		if _, exp, ok := verifySessionToken(a.token, cookie.Value, now); ok {
+			a.revokedMu.Lock()
+			for k, v := range a.revoked {
+				if now.After(v) {
+					delete(a.revoked, k)
+				}
+			}
+			a.revoked[cookie.Value] = exp
+			a.revokedMu.Unlock()
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *apiServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	st, _ := loadState(stateFile)
+	configured := st.AdminUser != "" && st.AdminPassHash != ""
+	user, ok := a.authenticateRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"authenticated":    false,
+			"admin_configured": configured,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated":    true,
+		"username":         user,
+		"admin_configured": configured,
 	})
 }
 

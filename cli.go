@@ -28,6 +28,7 @@ const help = `Uso: ctiral <comando>
   history [URL_GITHUB]
   projects
   remove URL_GITHUB
+  set-password [USUARIO]
   token
   serve
   --help
@@ -113,6 +114,8 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 		return runProjects(w)
 	case "remove":
 		return runRemove(w, args[1:])
+	case "set-password":
+		return runSetPassword(w, os.Stdin, args[1:])
 	case "token":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral token")
