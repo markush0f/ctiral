@@ -1,17 +1,23 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,14 +25,17 @@ const webhookListen = "127.0.0.1:8090"
 
 var commitPattern = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
+type gitCheckoutFunc func(repo, commit, token, dir string) error
+type installTokenFunc func(st appState, installationID int64) (string, error)
+
 // runServer starts the local HTTP webhook listener for all repositories registered in stateFile.
-func runServer() error {
+func runServer(podman podmanRunner) error {
 	st, err := loadState(stateFile)
 	if err != nil {
 		return err
 	}
-	if len(st.Repos) == 0 || len(st.WebhookSecret) < 32 {
-		return errors.New("no hay proyectos registrados; ejecuta `ctiral login` y `ctiral add URL_GITHUB URL_PUBLICA` primero")
+	if len(st.Repos) == 0 || st.AppID == 0 || len(st.WebhookSecret) < 16 {
+		return errors.New("no hay proyectos registrados; ejecuta `ctiral login URL_PUBLICA` y `ctiral add URL_GITHUB` primero")
 	}
 	listener, err := net.Listen("tcp", webhookListen)
 	if err != nil {
@@ -34,18 +43,196 @@ func runServer() error {
 	}
 	defer listener.Close()
 
+	gh := defaultGitHubClient()
+	fetchToken := func(cur appState, installationID int64) (string, error) {
+		if installationID == 0 || cur.AppID == 0 || cur.PrivateKeyPEM == "" {
+			return "", nil
+		}
+		return gh.installationToken(cur.AppID, cur.PrivateKeyPEM, installationID)
+	}
+
+	queue := newDeployQueue(func(repo, commit string, installationID int64) {
+		current, err := loadState(stateFile)
+		if err != nil {
+			log.Printf("[ctiral] Error leyendo estado para %s: %v", repo, err)
+			return
+		}
+		log.Printf("[ctiral] Desplegando %s (%s)...", repo, commit[:12])
+		if err := deployRepoCommit(current, repo, commit, installationID, fetchToken, checkoutGitHubCommit, podman); err != nil {
+			log.Printf("[ctiral] Error desplegando %s (%s): %v", repo, commit[:12], err)
+			return
+		}
+		log.Printf("[ctiral] Despliegue completado: %s (%s)", repo, commit[:12])
+	})
+
 	mux := http.NewServeMux()
-	// shortcut: logs pushes only; trigger Docker build and deploy here when ready.
-	mux.Handle("/webhooks/github", githubPushWebhook(st.Repos, []byte(st.WebhookSecret), func(fullName, ref, commit string) {
+	mux.Handle("/webhooks/github", dynamicWebhookHandler(func() (appState, error) {
+		return loadState(stateFile)
+	}, func(fullName, ref, commit string, installationID int64) {
 		log.Printf("[ctiral] Push recibido en %s (%s): %s", fullName, ref, commit)
+		queue.enqueue(fullName, commit, installationID)
 	}))
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Printf("Escuchando webhooks de %d proyecto(s) (%s) en http://%s/webhooks/github", len(st.Repos), strings.Join(st.Repos, ", "), webhookListen)
 	return srv.Serve(listener)
 }
 
+// dynamicWebhookHandler reloads state per request so `ctiral add` and `ctiral remove` take effect without restarting `serve`.
+func dynamicWebhookHandler(load func() (appState, error), onPush func(repo, ref, commit string, installationID int64)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		st, err := load()
+		if err != nil || len(st.WebhookSecret) < 16 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		githubPushWebhook(st.Repos, []byte(st.WebhookSecret), onPush)(w, r)
+	}
+}
+
+func containerNameForRepo(repo string) string {
+	name := strings.ReplaceAll(strings.ToLower(repo), "/", "-")
+	if len(name) > 63 {
+		name = name[:63]
+	}
+	return name
+}
+
+// deployRepoCommit checks out the pushed commit, builds its root Containerfile/Dockerfile, and replaces the managed container.
+func deployRepoCommit(st appState, repo, commit string, installationID int64, getToken installTokenFunc, checkout gitCheckoutFunc, podman podmanRunner) error {
+	if !repoPattern.MatchString(repo) || !commitPattern.MatchString(commit) {
+		return errors.New("repositorio o commit inválido")
+	}
+	var host, port uint64
+	if rawPort := st.Ports[strings.ToLower(repo)]; rawPort != "" {
+		var err error
+		host, port, err = parsePortMapping(rawPort)
+		if err != nil {
+			return err
+		}
+	}
+	var token string
+	if getToken != nil {
+		var err error
+		token, err = getToken(st, installationID)
+		if err != nil {
+			return err
+		}
+	}
+	dir, err := os.MkdirTemp("", "ctiral-build-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	if err := checkout(repo, commit, token, dir); err != nil {
+		return err
+	}
+	name := containerNameForRepo(repo)
+	image := "ctiral-" + name + ":" + commit[:12]
+	if err := podman.build(image, dir); err != nil {
+		return err
+	}
+	_, err = podman.redeploy(name, image, host, port)
+	return err
+}
+
+// checkoutGitHubCommit fetches a single commit into dir using Git HTTP header auth so the token stays out of CLI args and disk.
+func checkoutGitHubCommit(repo, commit, token, dir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if token != "" {
+		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+		env = append(env,
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+			"GIT_CONFIG_VALUE_0=Authorization: Basic "+auth,
+		)
+	}
+	runGit := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("git %s superó el tiempo de espera", args[0])
+			}
+			return fmt.Errorf("git %s: %w", args[0], err)
+		}
+		return nil
+	}
+	if err := runGit("init", "--quiet"); err != nil {
+		return err
+	}
+	if err := runGit("remote", "add", "origin", "https://github.com/"+repo+".git"); err != nil {
+		return err
+	}
+	if err := runGit("fetch", "--depth", "1", "--quiet", "origin", commit); err != nil {
+		return err
+	}
+	return runGit("checkout", "--detach", "--quiet", "FETCH_HEAD")
+}
+
+type deployJob struct {
+	repo           string
+	commit         string
+	installationID int64
+}
+
+// deployQueue serializes deploys per repo and coalesces newer pushes while a build is running.
+type deployQueue struct {
+	mu      sync.Mutex
+	wg      sync.WaitGroup
+	running map[string]bool
+	pending map[string]deployJob
+	run     func(repo, commit string, installationID int64)
+}
+
+func newDeployQueue(run func(repo, commit string, installationID int64)) *deployQueue {
+	return &deployQueue{
+		running: make(map[string]bool),
+		pending: make(map[string]deployJob),
+		run:     run,
+	}
+}
+
+func (q *deployQueue) enqueue(repo, commit string, installationID int64) {
+	key := strings.ToLower(repo)
+	q.mu.Lock()
+	q.pending[key] = deployJob{repo: repo, commit: commit, installationID: installationID}
+	if q.running[key] {
+		q.mu.Unlock()
+		return
+	}
+	q.running[key] = true
+	q.wg.Add(1)
+	q.mu.Unlock()
+
+	go func() {
+		defer q.wg.Done()
+		for {
+			q.mu.Lock()
+			job, ok := q.pending[key]
+			if !ok {
+				delete(q.running, key)
+				q.mu.Unlock()
+				return
+			}
+			delete(q.pending, key)
+			q.mu.Unlock()
+			q.run(job.repo, job.commit, job.installationID)
+		}
+	}()
+}
+
+func (q *deployQueue) wait() {
+	q.wg.Wait()
+}
+
 // githubPushWebhook verifies GitHub's HMAC-SHA256 signature and calls onPush for pushes to main on registered repos.
-func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, commit string)) http.HandlerFunc {
+func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, commit string, installationID int64)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -77,6 +264,9 @@ func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, com
 			Repository struct {
 				FullName string `json:"full_name"`
 			}
+			Installation struct {
+				ID int64 `json:"id"`
+			}
 		}
 		if err := json.Unmarshal(body, &push); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -86,7 +276,7 @@ func githubPushWebhook(repos []string, secret []byte, onPush func(repo, ref, com
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		onPush(push.Repository.FullName, push.Ref, push.After)
+		onPush(push.Repository.FullName, push.Ref, push.After, push.Installation.ID)
 		w.WriteHeader(http.StatusAccepted)
 	}
 }

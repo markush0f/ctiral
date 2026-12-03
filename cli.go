@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const help = `Uso: ctiral <comando>
@@ -16,18 +15,20 @@ const help = `Uso: ctiral <comando>
   list
   start NOMBRE
   stop NOMBRE
-  login
-  add URL_GITHUB [URL_PUBLICA]
+  login URL_PUBLICA [NOMBRE_APP]
+  add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]
+  projects
+  remove URL_GITHUB
   serve
   --help
 `
 
-// Restrict container names and image refs to prevent Docker flag injection.
+// Restrict container names and image refs to prevent Podman flag injection.
 var namePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,254}$`)
 
 // runCLI validates subcommand arguments and dispatches execution.
-func runCLI(w io.Writer, args []string, docker dockerRunner) error {
+func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
 		_, err := io.WriteString(w, help)
 		return err
@@ -46,37 +47,38 @@ func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 		}
 		var host, port uint64
 		if len(args) == 4 {
-			hostText, portText, _ := strings.Cut(args[3], ":")
-			var hostErr, portErr error
-			host, hostErr = strconv.ParseUint(hostText, 10, 16)
-			port, portErr = strconv.ParseUint(portText, 10, 16)
-			if hostErr != nil || portErr != nil || host == 0 || port == 0 {
-				return errors.New("usa PUERTO_LOCAL:PUERTO_CONTENEDOR con ambos puertos entre 1 y 65535")
+			host, port, err = parsePortMapping(args[3])
+			if err != nil {
+				return err
 			}
 		}
-		out, err = docker.deploy(name, image, host, port)
+		out, err = podman.deploy(name, image, host, port)
 	case "list":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral list")
 		}
-		out, err = docker.list()
+		out, err = podman.list()
 	case "start", "stop":
 		if len(args) != 2 || !namePattern.MatchString(args[1]) {
 			return fmt.Errorf("uso: ctiral %s NOMBRE", args[0])
 		}
-		out, err = docker.setState(args[0], args[1])
+		out, err = podman.setState(args[0], args[1])
 	case "login":
-		if len(args) != 1 {
-			return errors.New("uso: ctiral login")
-		}
-		return runLogin(w, defaultGitHubClient(), time.Sleep)
+		return runLogin(w, args[1:], defaultGitHubClient())
 	case "add":
-		return runAdd(w, args[1:], defaultGitHubClient())
+		return runAdd(w, args[1:])
+	case "projects":
+		if len(args) != 1 {
+			return errors.New("uso: ctiral projects")
+		}
+		return runProjects(w)
+	case "remove":
+		return runRemove(w, args[1:])
 	case "serve":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral serve")
 		}
-		return runServer()
+		return runServer(podman)
 	default:
 		return fmt.Errorf("comando desconocido: %q; ejecuta ctiral --help", args[0])
 	}
@@ -86,4 +88,17 @@ func runCLI(w io.Writer, args []string, docker dockerRunner) error {
 	}
 	_, err = w.Write(out)
 	return err
+}
+
+func parsePortMapping(raw string) (uint64, uint64, error) {
+	hostText, portText, ok := strings.Cut(raw, ":")
+	if !ok {
+		return 0, 0, errors.New("usa PUERTO_LOCAL:PUERTO_CONTENEDOR con ambos puertos entre 1 y 65535")
+	}
+	host, hostErr := strconv.ParseUint(hostText, 10, 16)
+	port, portErr := strconv.ParseUint(portText, 10, 16)
+	if hostErr != nil || portErr != nil || host == 0 || port == 0 {
+		return 0, 0, errors.New("usa PUERTO_LOCAL:PUERTO_CONTENEDOR con ambos puertos entre 1 y 65535")
+	}
+	return host, port, nil
 }

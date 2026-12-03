@@ -1,44 +1,59 @@
 package main
 
 import (
-	"bytes"
+	"context"
+	"crypto"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const stateFile = ".ctiral.json"
 
 var repoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$`)
+var appNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,33}$`)
 
 type appState struct {
-	Token         string   `json:"token,omitempty"`
-	WebhookSecret string   `json:"webhook_secret,omitempty"`
-	PublicURL     string   `json:"public_url,omitempty"`
-	Repos         []string `json:"repos,omitempty"`
+	AppID         int64             `json:"app_id,omitempty"`
+	AppSlug       string            `json:"app_slug,omitempty"`
+	PrivateKeyPEM string            `json:"private_key_pem,omitempty"`
+	WebhookSecret string            `json:"webhook_secret,omitempty"`
+	PublicURL     string            `json:"public_url,omitempty"`
+	Repos         []string          `json:"repos,omitempty"`
+	Ports         map[string]string `json:"ports,omitempty"`
 }
 
 type githubClient struct {
-	authBase string
-	apiBase  string
-	http     *http.Client
+	webBase string
+	apiBase string
+	http    *http.Client
 }
 
 func defaultGitHubClient() githubClient {
 	return githubClient{
-		authBase: "https://github.com",
-		apiBase:  "https://api.github.com",
-		http:     &http.Client{Timeout: 15 * time.Second},
+		webBase: "https://github.com",
+		apiBase: "https://api.github.com",
+		http:    &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -81,23 +96,6 @@ func saveState(path string, st appState) error {
 	return os.Rename(file.Name(), path)
 }
 
-// envOrDotEnv prefers process environment variables over .env so deployed config wins.
-func envOrDotEnv(key string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	data, err := os.ReadFile(".env")
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.TrimSpace(k) == key {
-			return strings.Trim(strings.TrimSpace(v), `"'`)
-		}
-	}
-	return ""
-}
-
 // parseGitHubRepo accepts OWNER/REPO or https://github.com/OWNER/REPO[.git].
 func parseGitHubRepo(input string) (string, error) {
 	raw := strings.TrimSpace(input)
@@ -123,116 +121,313 @@ func validatePublicURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-func generateSecret() (string, error) {
-	buf := make([]byte, 32)
+func randomHex(nBytes int) (string, error) {
+	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
 }
 
-// runLogin authenticates with GitHub using OAuth Device Flow and stores the token in stateFile.
-func runLogin(w io.Writer, gh githubClient, sleep func(time.Duration)) error {
-	clientID := envOrDotEnv("CTIRAL_GITHUB_CLIENT_ID")
-	if clientID == "" {
-		return errors.New("configura CTIRAL_GITHUB_CLIENT_ID (en tu entorno o .env) con el Client ID de tu GitHub OAuth App")
+type manifestConversion struct {
+	ID            int64  `json:"id"`
+	Slug          string `json:"slug"`
+	PEM           string `json:"pem"`
+	WebhookSecret string `json:"webhook_secret"`
+	HTMLURL       string `json:"html_url"`
+}
+
+// runLogin creates a dedicated GitHub App for this server via the GitHub App Manifest flow (Coolify-style).
+func runLogin(w io.Writer, args []string, gh githubClient) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("uso: ctiral login URL_PUBLICA [NOMBRE_APP]")
 	}
-	form := url.Values{"client_id": {clientID}, "scope": {"repo"}}
-	req, err := http.NewRequest(http.MethodPost, gh.authBase+"/login/device/code", strings.NewReader(form.Encode()))
+	publicURL, err := validatePublicURL(args[0])
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := gh.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("error conectando con GitHub: %w", err)
-	}
-	defer res.Body.Close()
-	var code struct {
-		DeviceCode      string `json:"device_code"`
-		UserCode        string `json:"user_code"`
-		VerificationURI string `json:"verification_uri"`
-		ExpiresIn       int    `json:"expires_in"`
-		Interval        int    `json:"interval"`
-		Error           string `json:"error"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&code); err != nil {
-		return fmt.Errorf("respuesta inválida de GitHub: %w", err)
-	}
-	if res.StatusCode != http.StatusOK || code.DeviceCode == "" {
-		return fmt.Errorf("GitHub rechazó el inicio de sesión (%s)", code.Error)
-	}
-	fmt.Fprintf(w, "Abre %s e introduce el código: %s\nEsperando autorización...\n", code.VerificationURI, code.UserCode)
-
-	interval := time.Duration(code.Interval) * time.Second
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
-	deadline := time.Now().Add(time.Duration(code.ExpiresIn) * time.Second)
-	if code.ExpiresIn <= 0 {
-		deadline = time.Now().Add(10 * time.Minute)
-	}
-	for time.Now().Before(deadline) {
-		sleep(interval)
-		token, errCode, err := gh.pollDeviceToken(clientID, code.DeviceCode)
+	appName := ""
+	if len(args) == 2 {
+		appName = strings.TrimSpace(args[1])
+		if !appNamePattern.MatchString(appName) {
+			return errors.New("nombre de app inválido (1-34 caracteres alfanuméricos, espacios, - o _)")
+		}
+	} else {
+		suffix, err := randomHex(3)
 		if err != nil {
 			return err
 		}
-		switch errCode {
-		case "":
-			st, err := loadState(stateFile)
-			if err != nil {
-				return err
-			}
-			st.Token = token
-			if err := saveState(stateFile, st); err != nil {
-				return err
-			}
-			_, err = fmt.Fprintln(w, "Sesión de GitHub iniciada y guardada en .ctiral.json")
-			return err
-		case "authorization_pending":
-			continue
-		case "slow_down":
-			interval += 5 * time.Second
-		default:
-			return fmt.Errorf("autorización cancelada o fallida (%s)", errCode)
-		}
+		appName = "ctiral-" + suffix
 	}
-	return errors.New("el código de autorización expiró; vuelve a ejecutar ctiral login")
+	csrfState, err := randomHex(16)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", webhookListen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	done := make(chan error, 1)
+	var finishOnce sync.Once
+	finish := func(err error) { finishOnce.Do(func() { done <- err }) }
+
+	mux := manifestSetupMux(publicURL, appName, csrfState, gh, func(conv manifestConversion) error {
+		st, err := loadState(stateFile)
+		if err != nil {
+			return err
+		}
+		st.AppID = conv.ID
+		st.AppSlug = conv.Slug
+		st.PrivateKeyPEM = conv.PEM
+		st.WebhookSecret = conv.WebhookSecret
+		st.PublicURL = publicURL
+		if err := saveState(stateFile, st); err != nil {
+			return err
+		}
+		installURL := gh.webBase + "/apps/" + url.PathEscape(conv.Slug) + "/installations/new"
+		fmt.Fprintf(w, "GitHub App %q (ID %d) creada y guardada en %s\nInstálala en tus repos aquí: %s\n", conv.Slug, conv.ID, stateFile, installURL)
+		finish(nil)
+		return nil
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+	go func() {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			finish(err)
+		}
+	}()
+
+	fmt.Fprintf(w, "Abre %s/github/setup en tu navegador para crear tu GitHub App (escuchando en http://%s)...\n", publicURL, webhookListen)
+	err = <-done
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	return err
 }
 
-func (gh githubClient) pollDeviceToken(clientID, deviceCode string) (string, string, error) {
-	form := url.Values{
-		"client_id":   {clientID},
-		"device_code": {deviceCode},
-		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
+func manifestSetupMux(publicURL, appName, csrfState string, gh githubClient, onCreated func(manifestConversion) error) *http.ServeMux {
+	manifest := map[string]any{
+		"name": appName,
+		"url":  publicURL,
+		"hook_attributes": map[string]any{
+			"url":    publicURL + "/webhooks/github",
+			"active": true,
+		},
+		"redirect_url": publicURL + "/github/callback",
+		"public":       false,
+		"default_permissions": map[string]string{
+			"contents": "read",
+		},
+		"default_events": []string{"push"},
 	}
-	req, err := http.NewRequest(http.MethodPost, gh.authBase+"/login/oauth/access_token", strings.NewReader(form.Encode()))
+	manifestJSON, _ := json.Marshal(manifest)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/github/setup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		action := gh.webBase + "/settings/apps/new?state=" + url.QueryEscape(csrfState)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body><form id="f" method="post" action="%s"><input type="hidden" name="manifest" value="%s"><button type="submit">Crear GitHub App en GitHub</button></form><script>document.getElementById("f").submit();</script></body></html>`,
+			html.EscapeString(action), html.EscapeString(string(manifestJSON)))
+	})
+	mux.HandleFunc("/github/callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		gotState := r.URL.Query().Get("state")
+		code := r.URL.Query().Get("code")
+		if code == "" || !hmac.Equal([]byte(gotState), []byte(csrfState)) {
+			http.Error(w, "estado o código inválido", http.StatusBadRequest)
+			return
+		}
+		conv, err := gh.convertAppManifest(code)
+		if err != nil {
+			http.Error(w, "error creando GitHub App: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		if err := onCreated(conv); err != nil {
+			http.Error(w, "error guardando configuración: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		installURL := gh.webBase + "/apps/" + url.PathEscape(conv.Slug) + "/installations/new"
+		http.Redirect(w, r, installURL, http.StatusFound)
+	})
+	return mux
+}
+
+func (gh githubClient) convertAppManifest(code string) (manifestConversion, error) {
+	var conv manifestConversion
+	req, err := http.NewRequest(http.MethodPost, gh.apiBase+"/app-manifests/"+url.PathEscape(code)+"/conversions", nil)
 	if err != nil {
-		return "", "", err
+		return conv, err
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/vnd.github+json")
 	res, err := gh.http.Do(req)
 	if err != nil {
-		return "", "", err
+		return conv, fmt.Errorf("error conectando con GitHub: %w", err)
 	}
 	defer res.Body.Close()
-	var tok struct {
-		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
+	if res.StatusCode != http.StatusCreated {
+		errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return conv, fmt.Errorf("GitHub devolvió HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	if err := json.NewDecoder(res.Body).Decode(&tok); err != nil {
-		return "", "", err
+	if err := json.NewDecoder(res.Body).Decode(&conv); err != nil {
+		return conv, err
 	}
-	return tok.AccessToken, tok.Error, nil
+	if conv.ID == 0 || conv.PEM == "" || conv.WebhookSecret == "" {
+		return conv, errors.New("respuesta incompleta de GitHub al crear la app")
+	}
+	return conv, nil
 }
 
-// runAdd registers a GitHub repository in stateFile and creates its push webhook via GitHub API.
-func runAdd(w io.Writer, args []string, gh githubClient) error {
+// signAppJWT signs a short-lived RS256 JWT to authenticate as the GitHub App.
+func signAppJWT(appID int64, pemKey string, now time.Time) (string, error) {
+	block, _ := pem.Decode([]byte(pemKey))
+	if block == nil {
+		return "", errors.New("clave privada PEM inválida")
+	}
+	var rsaKey *rsa.PrivateKey
+	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		rsaKey = k
+	} else if anyKey, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+		var ok bool
+		rsaKey, ok = anyKey.(*rsa.PrivateKey)
+		if !ok {
+			return "", errors.New("la clave privada debe ser RSA")
+		}
+	} else {
+		return "", fmt.Errorf("error leyendo clave privada RSA: %w", err)
+	}
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claims, err := json.Marshal(map[string]any{
+		"iat": now.Add(-60 * time.Second).Unix(),
+		"exp": now.Add(9 * time.Minute).Unix(),
+		"iss": strconv.FormatInt(appID, 10),
+	})
+	if err != nil {
+		return "", err
+	}
+	signingInput := header + "." + base64.RawURLEncoding.EncodeToString(claims)
+	digest := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// installationToken requests a short-lived GitHub App installation access token for cloning private repos.
+func (gh githubClient) installationToken(appID int64, pemKey string, installationID int64) (string, error) {
+	jwt, err := signAppJWT(appID, pemKey, time.Now())
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/app/installations/%d/access_tokens", gh.apiBase, installationID), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	res, err := gh.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("error pidiendo token de instalación a GitHub: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return "", fmt.Errorf("GitHub devolvió HTTP %d al pedir token de instalación: %s", res.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var tok struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&tok); err != nil {
+		return "", err
+	}
+	if tok.Token == "" {
+		return "", errors.New("GitHub devolvió un token de instalación vacío")
+	}
+	return tok.Token, nil
+}
+
+// runAdd registers a GitHub repository (and optional port mapping) in stateFile.
+func runAdd(w io.Writer, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
-		return errors.New("uso: ctiral add URL_GITHUB [URL_PUBLICA]")
+		return errors.New("uso: ctiral add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]")
+	}
+	repo, err := parseGitHubRepo(args[0])
+	if err != nil {
+		return err
+	}
+	portMapping := ""
+	if len(args) == 2 {
+		if _, _, err := parsePortMapping(args[1]); err != nil {
+			return err
+		}
+		portMapping = args[1]
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if st.AppID == 0 || st.WebhookSecret == "" {
+		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+	}
+	key := strings.ToLower(repo)
+	alreadyAdded := containsRepo(st.Repos, repo)
+	if !alreadyAdded {
+		st.Repos = append(st.Repos, repo)
+	}
+	if portMapping != "" {
+		if st.Ports == nil {
+			st.Ports = make(map[string]string)
+		}
+		st.Ports[key] = portMapping
+	}
+	if err := saveState(stateFile, st); err != nil {
+		return err
+	}
+	if alreadyAdded {
+		_, err = fmt.Fprintf(w, "Proyecto %s actualizado\n", repo)
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Proyecto %s registrado (asegúrate de tener instalada la GitHub App %q en ese repositorio)\n", repo, st.AppSlug)
+	return err
+}
+
+func runProjects(w io.Writer) error {
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if len(st.Repos) == 0 {
+		_, err = fmt.Fprintln(w, "No hay proyectos registrados.")
+		return err
+	}
+	if _, err = fmt.Fprintln(w, "REPO\tCONTENEDOR\tPUERTO"); err != nil {
+		return err
+	}
+	for _, repo := range st.Repos {
+		port := st.Ports[strings.ToLower(repo)]
+		if port == "" {
+			port = "-"
+		}
+		if _, err = fmt.Fprintf(w, "%s\t%s\t%s\n", repo, containerNameForRepo(repo), port); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runRemove unregisters a repository from stateFile.
+func runRemove(w io.Writer, args []string) error {
+	if len(args) != 1 {
+		return errors.New("uso: ctiral remove URL_GITHUB")
 	}
 	repo, err := parseGitHubRepo(args[0])
 	if err != nil {
@@ -242,75 +437,23 @@ func runAdd(w io.Writer, args []string, gh githubClient) error {
 	if err != nil {
 		return err
 	}
-	if st.Token == "" {
-		return errors.New("inicia sesión primero con `ctiral login`")
+	if !containsRepo(st.Repos, repo) {
+		return fmt.Errorf("el proyecto %s no está registrado", repo)
 	}
-	rawURL := st.PublicURL
-	if len(args) == 2 {
-		rawURL = args[1]
-	} else if envURL := envOrDotEnv("CTIRAL_PUBLIC_URL"); envURL != "" {
-		rawURL = envURL
-	}
-	if rawURL == "" {
-		return errors.New("indica tu URL pública HTTPS (ej: ctiral add https://github.com/OWNER/REPO https://tu-dominio) o configura CTIRAL_PUBLIC_URL")
-	}
-	publicURL, err := validatePublicURL(rawURL)
-	if err != nil {
-		return err
-	}
-	if st.WebhookSecret == "" {
-		st.WebhookSecret, err = generateSecret()
-		if err != nil {
-			return err
+	key := strings.ToLower(repo)
+	kept := make([]string, 0, len(st.Repos)-1)
+	for _, r := range st.Repos {
+		if !strings.EqualFold(r, repo) {
+			kept = append(kept, r)
 		}
 	}
-	if err := gh.createPushWebhook(st.Token, repo, publicURL+"/webhooks/github", st.WebhookSecret); err != nil {
-		return err
-	}
-	st.PublicURL = publicURL
-	if !containsRepo(st.Repos, repo) {
-		st.Repos = append(st.Repos, repo)
-	}
+	st.Repos = kept
+	delete(st.Ports, key)
 	if err := saveState(stateFile, st); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(w, "Proyecto %s registrado y webhook creado en GitHub (%s/webhooks/github)\n", repo, publicURL)
+	_, err = fmt.Fprintf(w, "Proyecto %s eliminado\n", repo)
 	return err
-}
-
-func (gh githubClient) createPushWebhook(token, repo, webhookURL, secret string) error {
-	payload := map[string]any{
-		"name":   "web",
-		"active": true,
-		"events": []string{"push"},
-		"config": map[string]string{
-			"url":          webhookURL,
-			"content_type": "json",
-			"secret":       secret,
-			"insecure_ssl": "0",
-		},
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequest(http.MethodPost, gh.apiBase+"/repos/"+repo+"/hooks", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("Content-Type", "application/json")
-	res, err := gh.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("error creando webhook en GitHub: %w", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode == http.StatusCreated {
-		return nil
-	}
-	errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	return fmt.Errorf("GitHub devolvió HTTP %d al crear el webhook: %s", res.StatusCode, strings.TrimSpace(string(errBody)))
 }
 
 func containsRepo(repos []string, target string) bool {

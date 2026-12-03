@@ -1,4 +1,4 @@
-// Ctiral is a command-line tool for deploying Docker images and managing their containers.
+// Ctiral is a command-line tool for deploying container images with Podman and managing their containers.
 package main
 
 import (
@@ -7,7 +7,7 @@ import (
 )
 
 func main() {
-	if err := runCLI(os.Stdout, os.Args[1:], runDocker); err != nil {
+	if err := runCLI(os.Stdout, os.Args[1:], runPodman); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
