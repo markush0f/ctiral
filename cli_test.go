@@ -10,7 +10,7 @@ import (
 func TestCLI(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	inspect := []string{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "app"}
-	base := []string{"run", "--detach", "--name", "app", "--label", managedLabel}
+	base := []string{"run", "--detach", "--restart=unless-stopped", "--name", "app", "--label", managedLabel}
 	podmanErr := errors.New("Podman unavailable")
 	for _, tc := range []struct {
 		name, lookup, output, wantErr string
@@ -38,6 +38,7 @@ func TestCLI(t *testing.T) {
 		{name: "reject extra repos arg", args: []string{"repos", "extra"}, wantErr: "uso: ctiral repos"},
 		{name: "reject invalid add repo", args: []string{"add", "not-a-repo"}, wantErr: "repositorio inválido"},
 		{name: "reject invalid env usage", args: []string{"env"}, wantErr: "uso: ctiral env"},
+		{name: "reject invalid volume usage", args: []string{"volume"}, wantErr: "uso: ctiral volume"},
 		{name: "reject extra projects arg", args: []string{"projects", "extra"}, wantErr: "uso: ctiral projects"},
 		{name: "reject missing remove arg", args: []string{"remove"}, wantErr: "uso: ctiral remove"},
 		{name: "reject extra serve arg", args: []string{"serve", "extra"}, wantErr: "uso: ctiral serve"},

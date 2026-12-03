@@ -49,6 +49,7 @@ func runPodman(args ...string) ([]byte, error) {
 type deployOptions struct {
 	host, port uint64
 	env        map[string]string
+	volumes    []string
 }
 
 func writeTempEnvFile(env map[string]string) (string, error) {
@@ -82,10 +83,13 @@ func writeTempEnvFile(env map[string]string) (string, error) {
 }
 
 func (podman podmanRunner) deploy(name, image string, opts deployOptions) ([]byte, error) {
-	cmd := []string{"run", "--detach", "--name", name, "--label", managedLabel}
+	cmd := []string{"run", "--detach", "--restart=unless-stopped", "--name", name, "--label", managedLabel}
 	if opts.host != 0 {
 		// Bind the published port only to the host's loopback interface.
 		cmd = append(cmd, "--publish", fmt.Sprintf("127.0.0.1:%d:%d", opts.host, opts.port))
+	}
+	for _, vol := range opts.volumes {
+		cmd = append(cmd, "--volume", vol)
 	}
 	if len(opts.env) > 0 {
 		envFile, err := writeTempEnvFile(opts.env)

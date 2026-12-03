@@ -22,6 +22,7 @@ const help = `Uso: ctiral <comando>
   repos
   add [URL_GITHUB] [PUERTO_LOCAL:PUERTO_CONTENEDOR]
   env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]
+  volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]
   projects
   remove URL_GITHUB
   serve
@@ -93,6 +94,8 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 		return runAdd(w, args[1:])
 	case "env":
 		return runEnv(w, args[1:])
+	case "volume":
+		return runVolume(w, args[1:])
 	case "projects":
 		if len(args) != 1 {
 			return errors.New("uso: ctiral projects")

@@ -307,10 +307,11 @@ func TestDeployRepoCommit(t *testing.T) {
 	commit := strings.Repeat("a", 40)
 	image := "ctiral-markush0f-ctiral:" + commit[:12]
 	st := appState{
-		AppID: 99,
-		Repos: []string{"markush0f/ctiral"},
-		Ports: map[string]string{"markush0f/ctiral": "8081:80"},
-		Env:   map[string]map[string]string{"markush0f/ctiral": {"API_KEY": "secret"}},
+		AppID:   99,
+		Repos:   []string{"markush0f/ctiral"},
+		Ports:   map[string]string{"markush0f/ctiral": "8081:80"},
+		Env:     map[string]map[string]string{"markush0f/ctiral": {"API_KEY": "secret"}},
+		Volumes: map[string][]string{"markush0f/ctiral": {"ctiral-data:/data"}},
 	}
 	getToken := func(cur appState, installationID int64) (string, error) {
 		if installationID != 555 {
@@ -366,7 +367,7 @@ func TestDeployRepoCommit(t *testing.T) {
 			{"ps", "--all", "--no-trunc", "--filter", "name=^markush0f-ctiral$", "--format", "{{.ID}}"},
 			{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "markush0f-ctiral"},
 			{"rm", "--force", id},
-			{"run", "--detach", "--name", "markush0f-ctiral", "--label", managedLabel, "--publish", "127.0.0.1:8081:80", "--env-file", envFilePath, "--", image},
+			{"run", "--detach", "--restart=unless-stopped", "--name", "markush0f-ctiral", "--label", managedLabel, "--publish", "127.0.0.1:8081:80", "--volume", "ctiral-data:/data", "--env-file", envFilePath, "--", image},
 		}
 		if !reflect.DeepEqual(calls, want) {
 			t.Fatalf("podman calls = %q, want %q", calls, want)

@@ -45,6 +45,7 @@ type appState struct {
 	Repos         []string                     `json:"repos,omitempty"`
 	Ports         map[string]string            `json:"ports,omitempty"`
 	Env           map[string]map[string]string `json:"env,omitempty"`
+	Volumes       map[string][]string          `json:"volumes,omitempty"`
 }
 
 type githubClient struct {
@@ -605,6 +606,7 @@ func runRemove(w io.Writer, args []string) error {
 	st.Repos = kept
 	delete(st.Ports, key)
 	delete(st.Env, key)
+	delete(st.Volumes, key)
 	if err := saveState(stateFile, st); err != nil {
 		return err
 	}
@@ -689,6 +691,111 @@ func runEnv(w io.Writer, args []string) error {
 		return nil
 	default:
 		return errors.New("uso: ctiral env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]")
+	}
+}
+
+func parseVolumeMapping(raw string) (string, error) {
+	spec := strings.TrimSpace(raw)
+	if spec == "" || strings.ContainsAny(spec, " \t\r\n\x00,") || strings.Contains(spec, "..") {
+		return "", errors.New("volumen inválido; usa ORIGEN:DESTINO (ej. datos:/app/data)")
+	}
+	src, dst, ok := strings.Cut(spec, ":")
+	if !ok || strings.Contains(dst, ":") || src == "" || !strings.HasPrefix(dst, "/") || dst == "/" {
+		return "", errors.New("volumen inválido; usa ORIGEN:DESTINO con destino absoluto (ej. datos:/app/data)")
+	}
+	if !strings.HasPrefix(src, "/") && !namePattern.MatchString(src) {
+		return "", errors.New("origen de volumen inválido; usa un nombre válido o una ruta absoluta")
+	}
+	return src + ":" + dst, nil
+}
+
+// runVolume manages persistent volumes per registered project.
+func runVolume(w io.Writer, args []string) error {
+	if len(args) < 2 {
+		return errors.New("uso: ctiral volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]")
+	}
+	action := args[0]
+	repo, err := parseGitHubRepo(args[1])
+	if err != nil {
+		return err
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if !containsRepo(st.Repos, repo) {
+		return fmt.Errorf("el proyecto %s no está registrado", repo)
+	}
+	key := strings.ToLower(repo)
+
+	switch action {
+	case "add":
+		if len(args) != 3 {
+			return errors.New("uso: ctiral volume add URL_GITHUB ORIGEN:DESTINO")
+		}
+		vol, err := parseVolumeMapping(args[2])
+		if err != nil {
+			return err
+		}
+		for _, existing := range st.Volumes[key] {
+			if existing == vol {
+				_, err = fmt.Fprintf(w, "Volumen %s ya configurado en %s\n", vol, repo)
+				return err
+			}
+		}
+		if st.Volumes == nil {
+			st.Volumes = make(map[string][]string)
+		}
+		st.Volumes[key] = append(st.Volumes[key], vol)
+		if err := saveState(stateFile, st); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "Volumen %s guardado en %s\n", vol, repo)
+		return err
+	case "remove":
+		if len(args) != 3 {
+			return errors.New("uso: ctiral volume remove URL_GITHUB ORIGEN:DESTINO")
+		}
+		target := strings.TrimSpace(args[2])
+		kept := make([]string, 0, len(st.Volumes[key]))
+		removed := false
+		for _, v := range st.Volumes[key] {
+			if v == target {
+				removed = true
+				continue
+			}
+			kept = append(kept, v)
+		}
+		if !removed {
+			return fmt.Errorf("el volumen %s no está configurado en %s", target, repo)
+		}
+		if len(kept) == 0 {
+			delete(st.Volumes, key)
+		} else {
+			st.Volumes[key] = kept
+		}
+		if err := saveState(stateFile, st); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(w, "Volumen %s eliminado de %s\n", target, repo)
+		return err
+	case "list":
+		if len(args) != 2 {
+			return errors.New("uso: ctiral volume list URL_GITHUB")
+		}
+		vols := st.Volumes[key]
+		if len(vols) == 0 {
+			_, err = fmt.Fprintln(w, "No hay volúmenes configurados.")
+			return err
+		}
+		for _, v := range vols {
+			if _, err := fmt.Fprintln(w, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return errors.New("uso: ctiral volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]")
 	}
 }
 
