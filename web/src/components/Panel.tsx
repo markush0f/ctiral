@@ -281,11 +281,10 @@ export default function Panel() {
           {notice && (
             <div
               role="alert"
-              className={`mb-4 rounded-lg border px-3 py-2 text-sm ${
-                notice.kind === "err"
-                  ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                  : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-              }`}
+              className={`mb-4 rounded-lg border px-3 py-2 text-sm ${notice.kind === "err"
+                ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                }`}
             >
               {notice.text}
             </div>
@@ -391,11 +390,10 @@ export default function Panel() {
                   setTab(item.id);
                   setNotice(null);
                 }}
-                className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                  active
-                    ? "bg-blue-600/15 text-blue-300 border border-blue-500/30"
-                    : "text-slate-300 hover:bg-[#19212e] border border-transparent"
-                }`}
+                className={`flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${active
+                  ? "bg-blue-600/15 text-blue-300 border border-blue-500/30"
+                  : "text-slate-300 hover:bg-[#19212e] border border-transparent"
+                  }`}
               >
                 <span className="flex items-center gap-2.5">
                   <Icon className="h-4 w-4 shrink-0" />
@@ -454,11 +452,10 @@ export default function Panel() {
         {notice && (
           <div
             role="status"
-            className={`mb-5 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm ${
-              notice.kind === "err"
-                ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-            }`}
+            className={`mb-5 flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-sm ${notice.kind === "err"
+              ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+              : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+              }`}
           >
             <span>{notice.text}</span>
             <button
