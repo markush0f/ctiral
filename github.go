@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto"
 	"crypto/hmac"
@@ -353,6 +354,157 @@ func (gh githubClient) installationToken(appID int64, pemKey string, installatio
 		return "", errors.New("GitHub devolvió un token de instalación vacío")
 	}
 	return tok.Token, nil
+}
+
+// listAccessibleRepos queries the GitHub App's installations and returns all repositories it can access.
+func (gh githubClient) listAccessibleRepos(appID int64, pemKey string) ([]string, error) {
+	jwt, err := signAppJWT(appID, pemKey, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	// shortcut: fetches up to 100 installations and 100 repos per installation, add Link pagination if needed.
+	req, err := http.NewRequest(http.MethodGet, gh.apiBase+"/app/installations?per_page=100", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	res, err := gh.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("error consultando instalaciones en GitHub: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return nil, fmt.Errorf("GitHub devolvió HTTP %d al listar instalaciones: %s", res.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var installs []struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&installs); err != nil {
+		return nil, err
+	}
+	if len(installs) == 0 {
+		return nil, errors.New("la GitHub App no está instalada en ninguna cuenta o repositorio")
+	}
+
+	var repos []string
+	for _, inst := range installs {
+		tok, err := gh.installationToken(appID, pemKey, inst.ID)
+		if err != nil {
+			return nil, err
+		}
+		repoReq, err := http.NewRequest(http.MethodGet, gh.apiBase+"/installation/repositories?per_page=100", nil)
+		if err != nil {
+			return nil, err
+		}
+		repoReq.Header.Set("Authorization", "Bearer "+tok)
+		repoReq.Header.Set("Accept", "application/vnd.github+json")
+		repoRes, err := gh.http.Do(repoReq)
+		if err != nil {
+			return nil, fmt.Errorf("error consultando repositorios en GitHub: %w", err)
+		}
+		var body struct {
+			Repositories []struct {
+				FullName string `json:"full_name"`
+			} `json:"repositories"`
+		}
+		status := repoRes.StatusCode
+		var errBody []byte
+		if status == http.StatusOK {
+			err = json.NewDecoder(repoRes.Body).Decode(&body)
+		} else {
+			errBody, _ = io.ReadAll(io.LimitReader(repoRes.Body, 4096))
+		}
+		repoRes.Body.Close()
+		if status != http.StatusOK {
+			return nil, fmt.Errorf("GitHub devolvió HTTP %d al listar repositorios: %s", status, strings.TrimSpace(string(errBody)))
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range body.Repositories {
+			if repoPattern.MatchString(r.FullName) && !containsRepo(repos, r.FullName) {
+				repos = append(repos, r.FullName)
+			}
+		}
+	}
+	return repos, nil
+}
+
+func runRepos(w io.Writer, gh githubClient) error {
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if st.AppID == 0 || st.PrivateKeyPEM == "" {
+		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+	}
+	repos, err := gh.listAccessibleRepos(st.AppID, st.PrivateKeyPEM)
+	if err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		_, err = fmt.Fprintln(w, "No hay repositorios accesibles para la GitHub App.")
+		return err
+	}
+	for _, repo := range repos {
+		mark := ""
+		if containsRepo(st.Repos, repo) {
+			mark = " [registrado]"
+		}
+		if _, err := fmt.Fprintf(w, "%s%s\n", repo, mark); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runAddInteractive fetches accessible repos from GitHub and prompts the user to select one and an optional port.
+func runAddInteractive(w io.Writer, r io.Reader, gh githubClient) error {
+	st, err := loadState(stateFile)
+	if err != nil {
+		return err
+	}
+	if st.AppID == 0 || st.PrivateKeyPEM == "" {
+		return errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
+	}
+	repos, err := gh.listAccessibleRepos(st.AppID, st.PrivateKeyPEM)
+	if err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		return errors.New("no hay repositorios accesibles para la GitHub App")
+	}
+	for i, repo := range repos {
+		mark := ""
+		if containsRepo(st.Repos, repo) {
+			mark = " [registrado]"
+		}
+		if _, err := fmt.Fprintf(w, "%d) %s%s\n", i+1, repo, mark); err != nil {
+			return err
+		}
+	}
+	reader := bufio.NewReader(r)
+	fmt.Fprint(w, "Elige número de repositorio: ")
+	choiceLine, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(choiceLine))
+	if err != nil || idx < 1 || idx > len(repos) {
+		return errors.New("selección inválida")
+	}
+	fmt.Fprint(w, "Puerto (PUERTO_LOCAL:PUERTO_CONTENEDOR, Enter para ninguno): ")
+	portLine, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	addArgs := []string{repos[idx-1]}
+	if port := strings.TrimSpace(portLine); port != "" {
+		addArgs = append(addArgs, port)
+	}
+	return runAdd(w, addArgs)
 }
 
 // runAdd registers a GitHub repository (and optional port mapping) in stateFile.

@@ -181,6 +181,71 @@ func TestRunAddProjectsAndRemove(t *testing.T) {
 	}
 }
 
+func TestListAccessibleReposAndInteractiveAdd(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/installations":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":7}]`))
+		case "/app/installations/7/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_repo_tok"}`))
+		case "/installation/repositories":
+			if r.Header.Get("Authorization") != "Bearer ghs_repo_tok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"repositories":[{"full_name":"markush0f/app1"},{"full_name":"markush0f/app2"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	if err := saveState(stateFile, appState{
+		AppID:         99,
+		AppSlug:       "ctiral-demo",
+		PrivateKeyPEM: pemKey,
+		WebhookSecret: strings.Repeat("s", 40),
+		Repos:         []string{"markush0f/app1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gh := githubClient{apiBase: srv.URL, http: srv.Client()}
+
+	var out strings.Builder
+	if err := runRepos(&out, gh); err != nil {
+		t.Fatalf("runRepos() error = %v", err)
+	}
+	wantRepos := "markush0f/app1 [registrado]\nmarkush0f/app2\n"
+	if out.String() != wantRepos {
+		t.Fatalf("runRepos() = %q, want %q", out.String(), wantRepos)
+	}
+
+	out.Reset()
+	if err := runAddInteractive(&out, strings.NewReader("2\n8082:80\n"), gh); err != nil {
+		t.Fatalf("runAddInteractive() error = %v", err)
+	}
+	st, err := loadState(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsRepo(st.Repos, "markush0f/app2") || st.Ports["markush0f/app2"] != "8082:80" {
+		t.Fatalf("unexpected state after interactive add: %+v", st)
+	}
+}
+
 func TestGitHubPushWebhook(t *testing.T) {
 	secret := []byte("test-secret")
 	payload := func(repo, ref string, deleted bool, installID int64) string {

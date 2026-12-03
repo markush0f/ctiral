@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,8 +16,11 @@ const help = `Uso: ctiral <comando>
   list
   start NOMBRE
   stop NOMBRE
+  logs NOMBRE
+  rm NOMBRE
   login URL_PUBLICA [NOMBRE_APP]
-  add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]
+  repos
+  add [URL_GITHUB] [PUERTO_LOCAL:PUERTO_CONTENEDOR]
   projects
   remove URL_GITHUB
   serve
@@ -62,10 +66,29 @@ func runCLI(w io.Writer, args []string, podman podmanRunner) error {
 		if len(args) != 2 || !namePattern.MatchString(args[1]) {
 			return fmt.Errorf("uso: ctiral %s NOMBRE", args[0])
 		}
-		out, err = podman.setState(args[0], args[1])
+		out, err = podman.runManaged(args[1], args[0])
+	case "logs":
+		if len(args) != 2 || !namePattern.MatchString(args[1]) {
+			return errors.New("uso: ctiral logs NOMBRE")
+		}
+		// shortcut: fixed --tail 200 to bound memory in cmd.Output(), add a --tail/-f flag if needed.
+		out, err = podman.runManaged(args[1], "logs", "--tail", "200")
+	case "rm":
+		if len(args) != 2 || !namePattern.MatchString(args[1]) {
+			return errors.New("uso: ctiral rm NOMBRE")
+		}
+		out, err = podman.runManaged(args[1], "rm", "--force")
 	case "login":
 		return runLogin(w, args[1:], defaultGitHubClient())
+	case "repos":
+		if len(args) != 1 {
+			return errors.New("uso: ctiral repos")
+		}
+		return runRepos(w, defaultGitHubClient())
 	case "add":
+		if len(args) == 1 {
+			return runAddInteractive(w, os.Stdin, defaultGitHubClient())
+		}
 		return runAdd(w, args[1:])
 	case "projects":
 		if len(args) != 1 {

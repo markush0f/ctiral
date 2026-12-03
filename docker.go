@@ -72,14 +72,14 @@ func (podman podmanRunner) inspectManaged(name string) (string, error) {
 	return fields[0], nil
 }
 
-// setState ensures the container is managed by Ctiral before starting or stopping it.
-func (podman podmanRunner) setState(action, name string) ([]byte, error) {
+// runManaged ensures the container is managed by Ctiral before running a Podman action on its ID.
+func (podman podmanRunner) runManaged(name string, args ...string) ([]byte, error) {
 	id, err := podman.inspectManaged(name)
 	if err != nil {
 		return nil, err
 	}
 	// Use the checked ID so a replacement with the same name is not affected.
-	return podman(action, id)
+	return podman(append(args, id)...)
 }
 
 func (podman podmanRunner) build(tag, dir string) error {
