@@ -189,6 +189,31 @@ func TestAPIProjectsGitHubAndSessionLogin(t *testing.T) {
 	if w := do("PUT", "/api/projects/markush0f/app1/branch", `{"branch":"production"}`); w.Code != http.StatusOK {
 		t.Fatalf("set branch = %d %s", w.Code, w.Body.String())
 	}
+	if w := do("PUT", "/api/projects/markush0f/app1/healthcheck", `{"path":"/health"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"/health"`) {
+		t.Fatalf("set healthcheck = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("PUT", "/api/projects/markush0f/app1/healthcheck", `{"path":"no-slash"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid healthcheck = %d, want 400", w.Code)
+	}
+	t.Setenv("CTIRAL_CADDY_ADMIN", "http://127.0.0.1:1")
+	if w := do("PUT", "/api/projects/markush0f/app1/domain", `{"domain":"app1.example.com"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"app1.example.com"`) {
+		t.Fatalf("set domain = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("PUT", "/api/projects/markush0f/app1/domain", `{"domain":"https://bad.example.com"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid domain = %d, want 400", w.Code)
+	}
+	if w := do("POST", "/api/proxy/sync", ""); w.Code != http.StatusOK {
+		t.Fatalf("sync proxy = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("PUT", "/api/projects/markush0f/app1/pipeline", `{"steps":[{"name":"test","image":"node:22-alpine","command":"npm test"}]}`); w.Code != http.StatusOK {
+		t.Fatalf("set pipeline = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/projects/markush0f/app1/pipeline", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"npm test"`) {
+		t.Fatalf("get pipeline = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("PUT", "/api/projects/markush0f/app1/pipeline", `{"steps":[{"name":"bad","image":"--privileged","command":"id"}]}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid pipeline image = %d, want 400", w.Code)
+	}
 	if w := do("POST", "/api/projects/markush0f/app1/redeploy", ""); w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), commit) {
 		t.Fatalf("redeploy = %d %s", w.Code, w.Body.String())
 	}
@@ -198,6 +223,9 @@ func TestAPIProjectsGitHubAndSessionLogin(t *testing.T) {
 	}
 	if w := do("GET", "/api/projects/markush0f/app1/deploys", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), commit) {
 		t.Fatalf("project deploys = %d %s", w.Code, w.Body.String())
+	}
+	if w := do("GET", "/api/deploys/1/steps", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"steps"`) {
+		t.Fatalf("deploy steps = %d %s", w.Code, w.Body.String())
 	}
 	if w := do("POST", "/api/auth/logout", ""); w.Code != http.StatusOK {
 		t.Fatalf("logout = %d", w.Code)

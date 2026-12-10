@@ -6,16 +6,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"ctiral/internal/config"
 	"ctiral/internal/engine"
 	"ctiral/internal/github"
 	"ctiral/internal/runtime/docker"
+	"ctiral/internal/storage"
 )
 
 func TestGitHubPushWebhook(t *testing.T) {
@@ -171,5 +175,187 @@ func TestDeployRepoCommitAndQueue(t *testing.T) {
 	q.Wait()
 	if !reflect.DeepEqual(seen, []string{"c1", "c3"}) {
 		t.Fatalf("queue seen = %q, want [c1 c3]", seen)
+	}
+}
+
+func TestPipelineStepsExecutionAndAbort(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.OpenDeployStore(filepath.Join(dir, config.HistoryDBFile))
+	if err != nil {
+		t.Fatalf("OpenDeployStore: %v", err)
+	}
+	defer store.Close()
+
+	commit := strings.Repeat("b", 40)
+	st := config.AppState{
+		Repos: []string{"owner/app"},
+		Env:   map[string]map[string]string{"owner/app": {"CI": "true"}},
+		Pipelines: map[string][]config.PipelineStep{
+			"owner/app": {
+				{Name: "test", Image: "golang:1.24", Command: "go test ./..."},
+			},
+		},
+	}
+	checkout := func(repo, sha, token, dst string) error { return nil }
+
+	// Happy path: checkout -> test -> build -> deploy all recorded in order.
+	recID, _ := store.Record("owner/app", "main", commit, "webhook", "running")
+	var stepRan bool
+	podman := docker.Runner(func(args ...string) ([]byte, error) {
+		switch {
+		case len(args) > 1 && args[0] == "run" && args[1] == "--rm":
+			stepRan = true
+			return []byte("PASS ok\n"), nil
+		case args[0] == "build":
+			return []byte("built image\n"), nil
+		case args[0] == "ps":
+			return []byte(""), nil
+		case args[0] == "run":
+			return []byte(strings.Repeat("a", 64) + "\n"), nil
+		default:
+			return []byte(""), nil
+		}
+	})
+	if err := engine.DeployRepoCommitWithSteps(st, "owner/app", commit, 0, nil, checkout, podman, store, recID); err != nil {
+		t.Fatalf("DeployRepoCommitWithSteps() error = %v", err)
+	}
+	if !stepRan {
+		t.Fatal("expected custom pipeline step to run")
+	}
+	steps, err := store.ListSteps(recID)
+	if err != nil || len(steps) != 4 {
+		t.Fatalf("ListSteps = (%+v, %v), want 4 steps", steps, err)
+	}
+	wantNames := []string{"checkout", "test", "build", "deploy"}
+	for i, name := range wantNames {
+		if steps[i].Name != name || steps[i].Status != "ok" {
+			t.Fatalf("step %d = (%s, %s), want (%s, ok)", i, steps[i].Name, steps[i].Status, name)
+		}
+	}
+	if !strings.Contains(steps[1].Output, "PASS ok") {
+		t.Fatalf("test step output = %q, want PASS ok", steps[1].Output)
+	}
+
+	// Failing pipeline step aborts before build/deploy.
+	failID, _ := store.Record("owner/app", "main", commit, "webhook", "running")
+	buildCalled := false
+	failPodman := docker.Runner(func(args ...string) ([]byte, error) {
+		if args[0] == "build" {
+			buildCalled = true
+		}
+		if len(args) > 1 && args[0] == "run" && args[1] == "--rm" {
+			return []byte("FAIL TestFoo\n"), errors.New("exit status 1")
+		}
+		return nil, nil
+	})
+	if err := engine.DeployRepoCommitWithSteps(st, "owner/app", commit, 0, nil, checkout, failPodman, store, failID); err == nil {
+		t.Fatal("expected pipeline step error")
+	}
+	if buildCalled {
+		t.Fatal("build must not run when a pipeline step fails")
+	}
+	failSteps, err := store.ListSteps(failID)
+	if err != nil || len(failSteps) != 2 || failSteps[1].Status != "failed" || !strings.Contains(failSteps[1].Output, "FAIL TestFoo") {
+		t.Fatalf("failSteps = (%+v, %v)", failSteps, err)
+	}
+}
+
+func TestHealthcheckPassAndAutoRollback(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.OpenDeployStore(filepath.Join(dir, config.HistoryDBFile))
+	if err != nil {
+		t.Fatalf("OpenDeployStore: %v", err)
+	}
+	defer store.Close()
+
+	origTimeout, origInterval, origBase := engine.HealthcheckTimeout, engine.HealthcheckInterval, engine.HealthcheckBaseURL
+	engine.HealthcheckTimeout = 60 * time.Millisecond
+	engine.HealthcheckInterval = 15 * time.Millisecond
+	defer func() {
+		engine.HealthcheckTimeout = origTimeout
+		engine.HealthcheckInterval = origInterval
+		engine.HealthcheckBaseURL = origBase
+	}()
+
+	status := http.StatusOK
+	hcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(status)
+	}))
+	defer hcSrv.Close()
+	engine.HealthcheckBaseURL = hcSrv.URL
+
+	commit := strings.Repeat("c", 40)
+	prevImg := "ctiral-owner-app:old111111111"
+	st := config.AppState{
+		Repos:        []string{"owner/app"},
+		Ports:        map[string]string{"owner/app": "8081:80"},
+		Healthchecks: map[string]string{"owner/app": "/health"},
+	}
+	checkout := func(repo, sha, token, dst string) error { return nil }
+	id64 := strings.Repeat("d", 64)
+
+	// 1. Failing healthcheck triggers automatic rollback to prevImg and skips image pruning.
+	status = http.StatusInternalServerError
+	var deployedImages []string
+	pruned := false
+	podman := docker.Runner(func(args ...string) ([]byte, error) {
+		switch args[0] {
+		case "build":
+			return []byte("built"), nil
+		case "ps":
+			return []byte(id64 + "\n"), nil
+		case "container":
+			if strings.Contains(args[3], "ImageName") {
+				return []byte(prevImg + "\n"), nil
+			}
+			return []byte(id64 + " owner-app true\n"), nil
+		case "rm":
+			return []byte(id64), nil
+		case "run":
+			deployedImages = append(deployedImages, args[len(args)-1])
+			return []byte(id64 + "\n"), nil
+		case "images":
+			pruned = true
+			return []byte(""), nil
+		default:
+			return []byte(""), nil
+		}
+	})
+
+	recFail, _ := store.Record("owner/app", "main", commit, "webhook", "running")
+	err = engine.DeployRepoCommitWithSteps(st, "owner/app", commit, 0, nil, checkout, podman, store, recFail)
+	if err == nil || !strings.Contains(err.Error(), "rollback automático") {
+		t.Fatalf("expected rollback error, got %v", err)
+	}
+	if pruned {
+		t.Fatal("must not prune old images when healthcheck fails")
+	}
+	wantImages := []string{"ctiral-owner-app:" + commit[:12], prevImg}
+	if !reflect.DeepEqual(deployedImages, wantImages) {
+		t.Fatalf("deployed images = %q, want %q", deployedImages, wantImages)
+	}
+	steps, _ := store.ListSteps(recFail)
+	if len(steps) != 5 || steps[3].Name != "healthcheck" || steps[3].Status != "failed" || steps[4].Name != "rollback" || steps[4].Status != "ok" {
+		t.Fatalf("unexpected rollback steps: %+v", steps)
+	}
+
+	// 2. Healthy container passes healthcheck and prunes old images.
+	status = http.StatusOK
+	deployedImages = nil
+	pruned = false
+	recOK, _ := store.Record("owner/app", "main", commit, "webhook", "running")
+	if err := engine.DeployRepoCommitWithSteps(st, "owner/app", commit, 0, nil, checkout, podman, store, recOK); err != nil {
+		t.Fatalf("healthy deploy error = %v", err)
+	}
+	if !pruned {
+		t.Fatal("expected old images to be pruned after passing healthcheck")
+	}
+	okSteps, _ := store.ListSteps(recOK)
+	if len(okSteps) != 4 || okSteps[3].Name != "healthcheck" || okSteps[3].Status != "ok" {
+		t.Fatalf("unexpected ok steps: %+v", okSteps)
 	}
 }

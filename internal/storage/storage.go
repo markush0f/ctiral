@@ -23,6 +23,19 @@ type DeployRecord struct {
 	FinishedAt string `json:"finished_at,omitempty"`
 }
 
+type DeployStepRecord struct {
+	ID         int64  `json:"id"`
+	DeployID   int64  `json:"deploy_id"`
+	StepOrder  int    `json:"step_order"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Output     string `json:"output,omitempty"`
+	StartedAt  string `json:"started_at"`
+	FinishedAt string `json:"finished_at,omitempty"`
+}
+
+const maxStepOutputBytes = 64 * 1024
+
 type DeployStore struct {
 	db *sql.DB
 }
@@ -49,6 +62,17 @@ func OpenDeployStore(path string) (*DeployStore, error) {
 			finished_at TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_deploys_repo_id ON deploys(lower(repo), id DESC);`,
+		`CREATE TABLE IF NOT EXISTS deploy_steps (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			deploy_id INTEGER NOT NULL,
+			step_order INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			status TEXT NOT NULL,
+			output TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL,
+			finished_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_deploy_steps_deploy_id ON deploy_steps(deploy_id, step_order ASC);`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			db.Close()
@@ -103,6 +127,64 @@ func (s *DeployStore) MarkFinished(id int64, deployErr error) error {
 	return err
 }
 
+func (s *DeployStore) StartStep(deployID int64, order int, name string) (int64, error) {
+	if s == nil || deployID == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.Exec(
+		`INSERT INTO deploy_steps (deploy_id, step_order, name, status, started_at) VALUES (?, ?, ?, 'running', ?)`,
+		deployID, order, name, now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *DeployStore) FinishStep(stepID int64, output string, stepErr error) error {
+	if s == nil || stepID == 0 {
+		return nil
+	}
+	status := "ok"
+	if stepErr != nil {
+		status = "failed"
+		if strings.TrimSpace(output) == "" {
+			output = stepErr.Error()
+		}
+	}
+	if len(output) > maxStepOutputBytes {
+		output = "...(truncado)...\n" + output[len(output)-maxStepOutputBytes:]
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`UPDATE deploy_steps SET status = ?, output = ?, finished_at = ? WHERE id = ?`, status, output, now, stepID)
+	return err
+}
+
+func (s *DeployStore) ListSteps(deployID int64) ([]DeployStepRecord, error) {
+	if s == nil || deployID == 0 {
+		return []DeployStepRecord{}, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT id, deploy_id, step_order, name, status, output, started_at, finished_at FROM deploy_steps WHERE deploy_id = ? ORDER BY step_order ASC, id ASC`,
+		deployID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	steps := []DeployStepRecord{}
+	for rows.Next() {
+		var rec DeployStepRecord
+		if err := rows.Scan(&rec.ID, &rec.DeployID, &rec.StepOrder, &rec.Name, &rec.Status, &rec.Output, &rec.StartedAt, &rec.FinishedAt); err != nil {
+			return nil, err
+		}
+		steps = append(steps, rec)
+	}
+	return steps, rows.Err()
+}
+
 func (s *DeployStore) List(repo string, limit int) ([]DeployRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
@@ -151,4 +233,13 @@ func ListDeployHistory(rawRepo string, limit int) ([]DeployRecord, error) {
 	}
 	defer store.Close()
 	return store.List(repo, limit)
+}
+
+func ListDeploySteps(deployID int64) ([]DeployStepRecord, error) {
+	store, err := OpenDeployStore(config.HistoryDBFile)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	return store.ListSteps(deployID)
 }

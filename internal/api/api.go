@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"ctiral/internal/engine"
 	"ctiral/internal/git"
 	"ctiral/internal/github"
+	"ctiral/internal/proxy"
 	"ctiral/internal/runtime/docker"
 	"ctiral/internal/storage"
 )
@@ -88,14 +90,22 @@ func (a *Server) Register(mux *http.ServeMux) {
 	api.HandleFunc("POST /api/projects/{owner}/{repo}/volumes", a.handleAddVolume)
 	api.HandleFunc("DELETE /api/projects/{owner}/{repo}/volumes", a.handleRemoveVolume)
 	api.HandleFunc("PUT /api/projects/{owner}/{repo}/branch", a.handleSetBranch)
+	api.HandleFunc("PUT /api/projects/{owner}/{repo}/healthcheck", a.handleSetHealthcheck)
+	api.HandleFunc("PUT /api/projects/{owner}/{repo}/domain", a.handleSetDomain)
+	api.HandleFunc("GET /api/projects/{owner}/{repo}/pipeline", a.handleGetPipeline)
+	api.HandleFunc("PUT /api/projects/{owner}/{repo}/pipeline", a.handleSetPipeline)
 	api.HandleFunc("POST /api/projects/{owner}/{repo}/redeploy", a.handleRedeployProject)
+	api.HandleFunc("POST /api/projects/{owner}/{repo}/push", a.handlePushDeploy)
 	api.HandleFunc("GET /api/projects/{owner}/{repo}/deploys", a.handleProjectDeploys)
 	api.HandleFunc("GET /api/deploys", a.handleAllDeploys)
+	api.HandleFunc("GET /api/deploys/{id}/steps", a.handleDeploySteps)
+	api.HandleFunc("POST /api/proxy/sync", a.handleSyncProxy)
 
 	mux.Handle("/api/", a.withCORS(a.requireAuth(api)))
 	mux.Handle("POST /api/auth/login", a.withCORS(http.HandlerFunc(a.handleAuthLogin)))
 	mux.Handle("POST /api/auth/logout", a.withCORS(http.HandlerFunc(a.handleAuthLogout)))
 	mux.Handle("GET /api/auth/me", a.withCORS(http.HandlerFunc(a.handleAuthMe)))
+	mux.Handle("POST /api/pair/claim", a.withCORS(http.HandlerFunc(a.handleClaimPairing)))
 	mux.Handle("OPTIONS /api/auth/", a.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
@@ -138,7 +148,7 @@ func RunServer(podman docker.Runner) error {
 	gh := github.DefaultClient()
 	fetchToken := func(cur config.AppState, installationID int64) (string, error) {
 		if installationID == 0 || cur.AppID == 0 || cur.PrivateKeyPEM == "" {
-			return "", nil
+			return cur.GitToken, nil
 		}
 		return gh.InstallationToken(cur.AppID, cur.PrivateKeyPEM, installationID)
 	}
@@ -154,7 +164,7 @@ func RunServer(podman docker.Runner) error {
 			return
 		}
 		log.Printf("[ctiral] Desplegando %s (%s)...", job.Repo, job.Commit[:12])
-		if err := engine.DeployRepoCommit(current, job.Repo, job.Commit, job.InstallationID, fetchToken, git.CheckoutGitHubCommit, podman); err != nil {
+		if err := engine.DeployRepoCommitWithSteps(current, job.Repo, job.Commit, job.InstallationID, fetchToken, git.CheckoutGitHubCommit, podman, store, job.RecordID); err != nil {
 			log.Printf("[ctiral] Error desplegando %s (%s): %v", job.Repo, job.Commit[:12], err)
 			_ = store.MarkFinished(job.RecordID, err)
 			return
@@ -680,6 +690,189 @@ func (a *Server) handleRedeployProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "branch": branch, "commit": sha, "status": "deployed"})
 }
 
+func (a *Server) handlePushDeploy(w http.ResponseWriter, r *http.Request) {
+	repo, err := config.ParseGitHubRepo(r.PathValue("owner") + "/" + r.PathValue("repo"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var body struct {
+		Commit string `json:"commit"`
+		Branch string `json:"branch"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	commit := strings.TrimSpace(body.Commit)
+	if !config.CommitPattern.MatchString(commit) {
+		writeJSONError(w, http.StatusBadRequest, "commit SHA inválido (40 caracteres hex)")
+		return
+	}
+	st, err := config.LoadState(config.StateFile)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !config.ContainsRepo(st.Repos, repo) {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("el proyecto %s no está registrado", repo))
+		return
+	}
+	expectedBranch := config.BranchForRepo(st.Branches, repo)
+	branch := strings.TrimSpace(body.Branch)
+	if branch != "" && branch != expectedBranch {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"repo":   repo,
+			"branch": branch,
+			"commit": commit,
+			"status": "ignored",
+			"reason": fmt.Sprintf("rama %q distinta de la configurada (%q)", branch, expectedBranch),
+		})
+		return
+	}
+	if branch == "" {
+		branch = expectedBranch
+	}
+
+	if a.queue != nil {
+		recID, _ := a.store.Record(repo, branch, commit, "push", "queued")
+		a.queue.EnqueueWithID(repo, commit, 0, recID)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"deploy_id": recID,
+			"repo":      repo,
+			"branch":    branch,
+			"commit":    commit,
+			"status":    "queued",
+		})
+		return
+	}
+
+	var recID int64
+	if a.store != nil {
+		recID, _ = a.store.Record(repo, branch, commit, "push", "running")
+	}
+	getToken := func(cur config.AppState, _ int64) (string, error) { return cur.GitToken, nil }
+	err = engine.DeployRepoCommitWithSteps(st, repo, commit, 0, getToken, a.checkout, a.podman, a.store, recID)
+	if a.store != nil {
+		_ = a.store.MarkFinished(recID, err)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "branch": branch, "commit": commit, "status": "deployed"})
+}
+
+func (a *Server) handleClaimPairing(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Code   string `json:"code"`
+		Repo   string `json:"repo"`
+		Branch string `json:"branch"`
+		Commit string `json:"commit"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	repo, err := config.ParseGitHubRepo(body.Repo)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	branch := strings.TrimSpace(body.Branch)
+	if branch != "" && !config.BranchPattern.MatchString(branch) {
+		writeJSONError(w, http.StatusBadRequest, "rama inválida")
+		return
+	}
+	commit := strings.TrimSpace(body.Commit)
+	if commit != "" && !config.CommitPattern.MatchString(commit) {
+		writeJSONError(w, http.StatusBadRequest, "commit SHA inválido")
+		return
+	}
+
+	pc, err := config.ConsumePairingCode(strings.TrimSpace(body.Code))
+	if err != nil {
+		writeJSONError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	if _, _, _, err := config.AddProject(repo, pc.Port); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	if _, _, err := config.SetProjectBranch(repo, branch); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	nginxSynced := false
+	nginxWarning := ""
+	if pc.Domain != "" {
+		if _, _, err := config.SetProjectDomain(repo, pc.Domain); err != nil {
+			nginxWarning = err.Error()
+		} else if pc.Port != "" {
+			if st, err := config.LoadState(config.StateFile); err == nil {
+				if _, err := proxy.SyncNginx(st, proxy.RunNginx); err != nil {
+					nginxWarning = err.Error()
+				} else {
+					nginxSynced = true
+				}
+			}
+		}
+	}
+
+	apiToken := string(a.token)
+	if apiToken == "" {
+		apiToken, err = config.EnsureAPIToken()
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	var deployID int64
+	deployStatus := "skipped"
+	deployErrMsg := ""
+	if commit != "" {
+		if a.queue != nil {
+			deployID, _ = a.store.Record(repo, branch, commit, "pair", "queued")
+			a.queue.EnqueueWithID(repo, commit, 0, deployID)
+			deployStatus = "queued"
+		} else if st, err := config.LoadState(config.StateFile); err == nil {
+			if a.store != nil {
+				deployID, _ = a.store.Record(repo, branch, commit, "pair", "running")
+			}
+			getToken := func(cur config.AppState, _ int64) (string, error) { return cur.GitToken, nil }
+			err = engine.DeployRepoCommitWithSteps(st, repo, commit, 0, getToken, a.checkout, a.podman, a.store, deployID)
+			if a.store != nil {
+				_ = a.store.MarkFinished(deployID, err)
+			}
+			if err != nil {
+				deployStatus = "failed"
+				deployErrMsg = err.Error()
+			} else {
+				deployStatus = "deployed"
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repo":          repo,
+		"branch":        branch,
+		"port":          pc.Port,
+		"domain":        pc.Domain,
+		"api_token":     apiToken,
+		"deploy_id":     deployID,
+		"deploy_status": deployStatus,
+		"deploy_error":  deployErrMsg,
+		"nginx_synced":  nginxSynced,
+		"nginx_warning": nginxWarning,
+	})
+}
+
 func parseLimitQuery(r *http.Request) int {
 	n, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
 	if err != nil || n <= 0 || n > 200 {
@@ -723,4 +916,98 @@ func (a *Server) handleProjectDeploys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deploys": deploys})
+}
+
+func (a *Server) handleGetPipeline(w http.ResponseWriter, r *http.Request) {
+	steps, err := config.GetProjectPipeline(r.PathValue("owner") + "/" + r.PathValue("repo"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"steps": steps})
+}
+
+func (a *Server) handleSetPipeline(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Steps []config.PipelineStep `json:"steps"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	repo, steps, err := config.SetProjectPipeline(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Steps)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"repo": repo, "steps": steps})
+}
+
+func (a *Server) handleDeploySteps(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "id de deploy inválido")
+		return
+	}
+	var steps []storage.DeployStepRecord
+	if a.store != nil {
+		steps, err = a.store.ListSteps(id)
+	} else {
+		steps, err = storage.ListDeploySteps(id)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"steps": steps})
+}
+
+func (a *Server) handleSetHealthcheck(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	repo, path, err := config.SetProjectHealthcheck(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Path)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"repo": repo, "healthcheck": path})
+}
+
+func (a *Server) handleSetDomain(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain string `json:"domain"`
+	}
+	if err := decodeJSONBody(w, r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	repo, domain, err := config.SetProjectDomain(r.PathValue("owner")+"/"+r.PathValue("repo"), body.Domain)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	st, _ := config.LoadState(config.StateFile)
+	syncRes := proxy.SyncCaddy(st)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repo":           repo,
+		"domain":         domain,
+		"caddy_synced":   syncRes.Synced,
+		"caddy_warning":  syncRes.Warning,
+		"caddyfile_path": syncRes.CaddyfilePath,
+	})
+}
+
+func (a *Server) handleSyncProxy(w http.ResponseWriter, r *http.Request) {
+	st, err := config.LoadState(config.StateFile)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	syncRes := proxy.SyncCaddy(st)
+	writeJSON(w, http.StatusOK, syncRes)
 }

@@ -3,6 +3,7 @@
 /.ctiral-*
 /.ctiral.db
 /.ctiral.db-*
+/.ctiral.Caddyfile
 /.env
 /web/node_modules
 /web/dist

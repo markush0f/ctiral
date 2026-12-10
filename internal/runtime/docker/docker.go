@@ -19,29 +19,32 @@ var idPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type Runner func(...string) ([]byte, error)
 
-// RunPodman invokes the Podman CLI without a shell and leaves pull progress on stderr.
+// RunPodman invokes the Podman CLI without a shell.
 func RunPodman(args ...string) ([]byte, error) {
+	isBuild := len(args) > 0 && args[0] == "build"
+	isStep := len(args) > 1 && args[0] == "run" && args[1] == "--rm"
 	timeout := 3 * time.Minute
-	if args[0] == "build" {
+	if isBuild {
 		timeout = 15 * time.Minute
+	} else if isStep {
+		timeout = 10 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "podman", args...)
-	cmd.Stderr = os.Stderr
 	var out []byte
 	var err error
-	if args[0] == "build" {
-		cmd.Stdout = os.Stderr
-		err = cmd.Run()
+	if isBuild || isStep {
+		out, err = cmd.CombinedOutput()
 	} else {
+		cmd.Stderr = os.Stderr
 		out, err = cmd.Output()
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("Podman %s superó el tiempo de espera; comprueba el estado antes de reintentar", args[0])
+			return out, fmt.Errorf("Podman %s superó el tiempo de espera; comprueba el estado antes de reintentar", args[0])
 		}
-		return nil, fmt.Errorf("Podman %s: %w", args[0], err)
+		return out, fmt.Errorf("Podman %s: %w", args[0], err)
 	}
 	return out, nil
 }
@@ -162,8 +165,47 @@ func (podman Runner) RunManaged(name string, args ...string) ([]byte, error) {
 }
 
 func (podman Runner) Build(tag, dir string) error {
-	_, err := podman("build", "--tag", tag, "--", dir)
+	_, err := podman.BuildOutput(tag, dir)
 	return err
+}
+
+func (podman Runner) BuildOutput(tag, dir string) ([]byte, error) {
+	return podman("build", "--tag", tag, "--", dir)
+}
+
+// RunStep executes a pipeline step inside an ephemeral container with the checked-out repo mounted at /workspace.
+func (podman Runner) RunStep(image, command, workdir string, env map[string]string) ([]byte, error) {
+	cmd := []string{"run", "--rm", "--workdir", "/workspace", "--volume", workdir + ":/workspace"}
+	if len(env) > 0 {
+		envFile, err := writeTempEnvFile(env)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(envFile)
+		cmd = append(cmd, "--env-file", envFile)
+	}
+	cmd = append(cmd, "--", image, "sh", "-c", command)
+	return podman(cmd...)
+}
+
+// CurrentImage returns the image currently used by a managed container, or "" if it does not exist.
+func (podman Runner) CurrentImage(name string) (string, error) {
+	out, err := podman("ps", "--all", "--no-trunc", "--filter", "name=^"+name+"$", "--format", "{{.ID}}")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return "", nil
+	}
+	id, err := podman.InspectManaged(name)
+	if err != nil {
+		return "", err
+	}
+	imgOut, err := podman("container", "inspect", "--format", "{{.ImageName}}", "--", id)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(imgOut)), nil
 }
 
 // Redeploy replaces an existing Ctiral-managed container (if any) and starts the new image.
