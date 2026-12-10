@@ -5,11 +5,45 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 )
+
+const defaultRegistriesConf = "unqualified-search-registries = [\"docker.io\"]\nshort-name-mode = \"permissive\"\n"
+
+// writeFallbackRegistriesConf creates a temp registries.conf for image-pulling commands when
+// neither CONTAINERS_REGISTRIES_CONF nor a user registries.conf is present, avoiding non-TTY short-name errors.
+func writeFallbackRegistriesConf(subcmd, envVal, userConfPath string) (string, error) {
+	if subcmd != "build" && subcmd != "run" && subcmd != "pull" {
+		return "", nil
+	}
+	if envVal != "" {
+		return "", nil
+	}
+	if userConfPath != "" {
+		if _, err := os.Stat(userConfPath); err == nil {
+			return "", nil
+		}
+	}
+	f, err := os.CreateTemp("", "ctiral-registries-*.conf")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if _, err := f.WriteString(defaultRegistriesConf); err != nil {
+		f.Close()
+		os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
 
 // Keep the existing label so the CLI can manage containers created by the web panel.
 const ManagedKey = "io.ctiral.managed"
@@ -32,6 +66,18 @@ func RunPodman(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "podman", args...)
+	var subcmd string
+	if len(args) > 0 {
+		subcmd = args[0]
+	}
+	var userConf string
+	if cfgDir, err := os.UserConfigDir(); err == nil {
+		userConf = filepath.Join(cfgDir, "containers", "registries.conf")
+	}
+	if regConf, err := writeFallbackRegistriesConf(subcmd, os.Getenv("CONTAINERS_REGISTRIES_CONF"), userConf); err == nil && regConf != "" {
+		defer os.Remove(regConf)
+		cmd.Env = append(os.Environ(), "CONTAINERS_REGISTRIES_CONF="+regConf)
+	}
 	var out []byte
 	var err error
 	if isBuild || isStep {
