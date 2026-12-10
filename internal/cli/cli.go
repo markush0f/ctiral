@@ -21,6 +21,7 @@ import (
 	"ctiral/internal/engine"
 	"ctiral/internal/git"
 	"ctiral/internal/github"
+	"ctiral/internal/proxy"
 	"ctiral/internal/runtime/docker"
 	"ctiral/internal/storage"
 )
@@ -33,9 +34,17 @@ const Help = `Uso: ctiral <comando>
   stop NOMBRE
   logs NOMBRE
   rm NOMBRE
+  check [NOMBRE]
+  nginx <add|rm|list|render|sync|test|reload>
+  convert [--apply] <RUTA_COMPOSE | docker run ...>
+  remote <login [URL] | status>
+  push [ARGS_GIT_PUSH...]
+  hook <install [OWNER/REPO] | notify OWNER/REPO RAMA COMMIT>
+  git-token [--clear]
   login URL_PUBLICA [NOMBRE_APP]
   repos
-  add [URL_GITHUB] [PUERTO_LOCAL:PUERTO_CONTENEDOR]
+  new [PUERTO_LOCAL:PUERTO_CONTENEDOR] [DOMINIO]
+  add [URL_GITHUB | CODIGO] [PUERTO_LOCAL:PUERTO_CONTENEDOR]
   env <set|unset|list> URL_GITHUB [CLAVE=VALOR|CLAVE]
   volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]
   branch URL_GITHUB RAMA
@@ -96,6 +105,20 @@ func Run(w io.Writer, args []string, podman docker.Runner) error {
 			return errors.New("uso: ctiral rm NOMBRE")
 		}
 		out, err = podman.RunManaged(args[1], "rm", "--force")
+	case "check":
+		return RunCheck(w, args[1:], podman)
+	case "nginx":
+		return RunNginx(w, args[1:], proxy.RunNginx)
+	case "convert":
+		return RunConvert(w, args[1:], podman)
+	case "remote":
+		return RunRemote(w, os.Stdin, args[1:])
+	case "push":
+		return RunPush(w, args[1:])
+	case "hook":
+		return RunHook(w, args[1:])
+	case "git-token":
+		return RunGitToken(w, os.Stdin, args[1:])
 	case "login":
 		return RunLogin(w, args[1:], github.DefaultClient())
 	case "repos":
@@ -103,6 +126,8 @@ func Run(w io.Writer, args []string, podman docker.Runner) error {
 			return errors.New("uso: ctiral repos")
 		}
 		return RunRepos(w, github.DefaultClient())
+	case "new":
+		return RunNew(w, os.Stdin, args[1:])
 	case "add":
 		if len(args) == 1 {
 			return RunAddInteractive(w, os.Stdin, github.DefaultClient())
@@ -283,8 +308,11 @@ func RunAddInteractive(w io.Writer, r io.Reader, gh github.Client) error {
 }
 
 func RunAdd(w io.Writer, args []string) error {
+	if len(args) == 1 && config.IsPairingToken(args[0]) {
+		return RunPairJoin(w, args[0])
+	}
 	if len(args) < 1 || len(args) > 2 {
-		return errors.New("uso: ctiral add URL_GITHUB [PUERTO_LOCAL:PUERTO_CONTENEDOR]")
+		return errors.New("uso: ctiral add <URL_GITHUB | CODIGO> [PUERTO_LOCAL:PUERTO_CONTENEDOR]")
 	}
 	rawPort := ""
 	if len(args) == 2 {
@@ -298,7 +326,11 @@ func RunAdd(w io.Writer, args []string) error {
 		_, err = fmt.Fprintf(w, "Proyecto %s actualizado\n", repo)
 		return err
 	}
-	_, err = fmt.Fprintf(w, "Proyecto %s registrado (asegúrate de tener instalada la GitHub App %q en ese repositorio)\n", repo, appSlug)
+	if appSlug != "" {
+		_, err = fmt.Fprintf(w, "Proyecto %s registrado (asegúrate de tener instalada la GitHub App %q en ese repositorio)\n", repo, appSlug)
+		return err
+	}
+	_, err = fmt.Fprintf(w, "Proyecto %s registrado\n", repo)
 	return err
 }
 
@@ -395,6 +427,8 @@ func RunVolume(w io.Writer, args []string) error {
 		return errors.New("uso: ctiral volume <add|remove|list> URL_GITHUB [ORIGEN:DESTINO]")
 	}
 	switch args[0] {
+	case "new":
+		return RunNew(w, os.Stdin, args[1:])
 	case "add":
 		if len(args) != 3 {
 			return errors.New("uso: ctiral volume add URL_GITHUB ORIGEN:DESTINO")
