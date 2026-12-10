@@ -117,8 +117,15 @@ func DeployRepoCommitWithSteps(st config.AppState, repo, commit string, installa
 	name := config.ContainerNameForRepo(repo)
 	image := "ctiral-" + name + ":" + commit[:12]
 	if err := runStep("build", func() (string, error) {
-		out, err := podman.BuildOutput(image, dir)
-		return string(out), err
+		stack, generated, err := EnsureContainerfile(dir)
+		if err != nil {
+			return "", err
+		}
+		out, buildErr := podman.BuildOutput(image, dir)
+		if generated {
+			return fmt.Sprintf("[ctiral] Sin Dockerfile: detectado %s, generado Containerfile\n%s", stack, string(out)), buildErr
+		}
+		return string(out), buildErr
 	}); err != nil {
 		return err
 	}
