@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-ira-bg: #060217;
+  --color-ira-panel: #110c24;
+  --color-ira-elevated: #191333;
+  --color-ira-purple: #883dec;
+  --color-ira-purple-hover: #9855f2;
+  --color-ira-purple-soft: #b282ff;
+  --color-ira-red: #f02e24;
+  --color-ira-red-soft: #ff6b63;
+  --color-ira-ok: #34d399;
+  --color-ira-white: #f7f7fb;
+  --color-ira-muted: #a89ec6;
+}
+
+@layer base {
+  html, body {
+    background-color: var(--color-ira-bg);
+    color: var(--color-ira-white);
+    font-family: var(--font-sans);
+    caret-color: var(--color-ira-purple-soft);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: var(--color-ira-purple);
+    color: var(--color-ira-white);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ira-purple);
+    outline-offset: 2px;
+  }
+
+  code, pre {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--color-ira-bg);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(178, 130, 255, 0.22);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(178, 130, 255, 0.38);
+  }
+}
+
+[hidden] {
+  display: none !important;
+}

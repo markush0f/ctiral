@@ -1,0 +1,294 @@
+---
+import Layout from '../layouts/Layout.astro';
+---
+
+<Layout title="Ctiral — IRA">
+  <div id="auth-view" class="grid min-h-screen place-items-center p-6" hidden>
+    <main class="w-full max-w-sm rounded-2xl border border-ira-purple-soft/15 bg-ira-panel p-7">
+      <div class="inline-flex items-center gap-2.5">
+        <img src="/iralogo.png" alt="Logo IRA" width="36" height="36" class="h-9 w-9 object-contain" />
+        <span class="text-base font-bold tracking-tight text-ira-white">ctiral</span>
+      </div>
+
+      <h1 class="mt-5 text-xl font-semibold tracking-tight text-ira-white">Conectar al servidor</h1>
+      <p class="mt-1.5 text-sm text-ira-muted">
+        Introduce el token generado con <code class="text-xs text-ira-purple-soft">ctiral token</code> o inicia sesión.
+      </p>
+
+      <div class="mt-5 grid grid-cols-2 rounded-xl border border-ira-purple-soft/15 bg-ira-bg p-1" role="tablist" aria-label="Método de acceso">
+        <button id="tab-token" type="button" role="tab" class="rounded-md bg-ira-elevated px-2.5 py-1.5 text-xs font-semibold text-ira-white cursor-pointer">Token</button>
+        <button id="tab-pass" type="button" role="tab" class="rounded-md px-2.5 py-1.5 text-xs font-semibold text-ira-muted hover:text-ira-white cursor-pointer">Usuario</button>
+      </div>
+
+      <form id="form-token" class="mt-4 flex flex-col gap-3.5">
+        <label class="flex flex-col gap-1.5">
+          <span class="text-xs font-medium text-ira-muted">Token API</span>
+          <input
+            id="input-token"
+            type="password"
+            autocomplete="off"
+            placeholder="Pega el token de ctiral token"
+            required
+            class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none"
+          />
+        </label>
+        <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-ira-purple px-3.5 py-2 text-sm font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">
+          Entrar
+        </button>
+      </form>
+
+      <form id="form-pass" class="mt-4 flex flex-col gap-3.5" hidden>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-xs font-medium text-ira-muted">Usuario</span>
+          <input
+            id="input-user"
+            type="text"
+            autocomplete="username"
+            required
+            class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white focus:border-ira-purple focus:outline-none"
+          />
+        </label>
+        <label class="flex flex-col gap-1.5">
+          <span class="text-xs font-medium text-ira-muted">Contraseña</span>
+          <input
+            id="input-pass"
+            type="password"
+            autocomplete="current-password"
+            required
+            class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white focus:border-ira-purple focus:outline-none"
+          />
+        </label>
+        <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-ira-purple px-3.5 py-2 text-sm font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">
+          Iniciar sesión
+        </button>
+      </form>
+
+      <p id="auth-error" class="mt-3.5 text-xs text-ira-red-soft" role="alert" hidden></p>
+    </main>
+  </div>
+
+  <div id="app-view" class="min-h-screen" hidden>
+    <header class="sticky top-0 z-20 border-b border-ira-purple-soft/15 bg-ira-bg/90 backdrop-blur-md">
+      <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-5 py-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <a href="/" class="inline-flex items-center gap-2.5 text-ira-white no-underline" aria-label="Ctiral inicio">
+            <img src="/iralogo.png" alt="Logo IRA" width="28" height="28" class="h-7 w-7 object-contain" />
+            <span class="text-base font-bold tracking-tight">ctiral</span>
+          </a>
+          <span id="server-dot" class="h-2 w-2 shrink-0 rounded-full bg-ira-muted" title="Estado del servidor"></span>
+          <nav class="ml-1 flex flex-wrap items-center gap-1" aria-label="Secciones">
+            <button data-view="projects" type="button" class="rounded-lg bg-ira-elevated px-3 py-1.5 text-sm font-medium text-ira-white cursor-pointer">Proyectos</button>
+            <button data-view="containers" type="button" class="rounded-lg px-3 py-1.5 text-sm font-medium text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white cursor-pointer">Contenedores</button>
+            <button data-view="deploys" type="button" class="rounded-lg px-3 py-1.5 text-sm font-medium text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white cursor-pointer">Historial</button>
+            <button data-view="proxy" type="button" class="rounded-lg px-3 py-1.5 text-sm font-medium text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white cursor-pointer">Proxy</button>
+            <button data-view="settings" type="button" class="rounded-lg px-3 py-1.5 text-sm font-medium text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white cursor-pointer">Ajustes</button>
+          </nav>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            id="btn-refresh"
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white disabled:opacity-45 cursor-pointer"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span>Actualizar</span>
+          </button>
+          <button
+            id="btn-logout"
+            type="button"
+            class="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-ira-muted transition hover:bg-ira-purple-soft/10 hover:text-ira-white cursor-pointer"
+          >
+            Salir
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="mx-auto max-w-5xl px-5 py-8 pb-16">
+      <div id="toast" role="status" aria-live="polite" hidden></div>
+
+      <!-- PROYECTOS -->
+      <section data-section="projects">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <h1 class="text-xl font-semibold tracking-tight text-ira-white">Proyectos</h1>
+          <div class="flex items-center gap-2">
+            <button id="btn-toggle-pair" type="button" class="rounded-lg border border-ira-purple-soft/15 bg-ira-elevated px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:border-ira-purple-soft/35 cursor-pointer">
+              Nuevo código
+            </button>
+            <button id="btn-toggle-add-proj" type="button" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">
+              Añadir proyecto
+            </button>
+          </div>
+        </div>
+
+        <form id="form-pair" class="mb-4 rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4" hidden>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">URL del servidor</span>
+              <input id="pair-url" type="url" placeholder="http://127.0.0.1:8090" required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Puerto (local:contenedor)</span>
+              <input id="pair-port" type="text" placeholder="18080:80" class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Dominio (opcional)</span>
+              <input id="pair-domain" type="text" placeholder="app.midominio.com" class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button type="submit" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Generar código</button>
+            <button id="btn-cancel-pair" type="button" class="rounded-lg px-3 py-1.5 text-xs font-semibold text-ira-muted hover:text-ira-white cursor-pointer">Cancelar</button>
+          </div>
+          <div id="pair-result" class="mt-3 flex items-center justify-between gap-2 rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2" hidden>
+            <code id="pair-cmd" class="overflow-x-auto text-xs text-ira-purple-soft"></code>
+            <button id="btn-copy-pair" type="button" class="shrink-0 rounded-md border border-ira-purple-soft/15 bg-ira-elevated px-2.5 py-1 text-xs font-semibold text-ira-white hover:border-ira-purple-soft/35 cursor-pointer">Copiar</button>
+          </div>
+        </form>
+
+        <form id="form-add-proj" class="mb-4 rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4" hidden>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Repositorio GitHub</span>
+              <input id="proj-repo" type="text" placeholder="usuario/repo o https://github.com/..." required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Puerto (opcional)</span>
+              <input id="proj-port" type="text" placeholder="18080:80" class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button type="submit" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Registrar</button>
+            <button id="btn-cancel-add-proj" type="button" class="rounded-lg px-3 py-1.5 text-xs font-semibold text-ira-muted hover:text-ira-white cursor-pointer">Cancelar</button>
+          </div>
+        </form>
+
+        <div id="projects-list" class="overflow-hidden rounded-xl border border-ira-purple-soft/15 bg-ira-panel"></div>
+      </section>
+
+      <!-- CONTENEDORES -->
+      <section data-section="containers" hidden>
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <h1 class="text-xl font-semibold tracking-tight text-ira-white">Contenedores</h1>
+          <button id="btn-toggle-deploy" type="button" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">
+            Desplegar imagen
+          </button>
+        </div>
+
+        <form id="form-deploy" class="mb-4 rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4" hidden>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Nombre</span>
+              <input id="dep-name" type="text" placeholder="mi-app" required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Imagen</span>
+              <input id="dep-image" type="text" placeholder="docker.io/library/nginx:alpine" required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Puerto (opcional)</span>
+              <input id="dep-port" type="text" placeholder="18080:80" class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+          </div>
+          <div class="mt-3 flex items-center gap-2">
+            <button type="submit" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Desplegar</button>
+            <button id="btn-cancel-deploy" type="button" class="rounded-lg px-3 py-1.5 text-xs font-semibold text-ira-muted hover:text-ira-white cursor-pointer">Cancelar</button>
+          </div>
+        </form>
+
+        <div id="containers-list" class="overflow-hidden rounded-xl border border-ira-purple-soft/15 bg-ira-panel"></div>
+      </section>
+
+      <!-- HISTORIAL -->
+      <section data-section="deploys" hidden>
+        <div class="mb-4 flex items-center justify-between gap-3">
+          <h1 class="text-xl font-semibold tracking-tight text-ira-white">Historial de despliegues</h1>
+        </div>
+        <div id="deploys-list" class="overflow-hidden rounded-xl border border-ira-purple-soft/15 bg-ira-panel"></div>
+      </section>
+
+      <!-- PROXY -->
+      <section data-section="proxy" hidden>
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <h1 class="text-xl font-semibold tracking-tight text-ira-white">Proxy (Nginx / Caddy)</h1>
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="btn-nginx-render" type="button" class="rounded-lg border border-ira-purple-soft/15 bg-ira-elevated px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:border-ira-purple-soft/35 cursor-pointer">Ver config</button>
+            <button id="btn-nginx-test" type="button" class="rounded-lg border border-ira-purple-soft/15 bg-ira-elevated px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:border-ira-purple-soft/35 cursor-pointer">Probar -t</button>
+            <button id="btn-nginx-sync" type="button" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Sincronizar Nginx</button>
+            <button id="btn-caddy-sync" type="button" class="rounded-lg border border-ira-purple-soft/15 bg-ira-elevated px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:border-ira-purple-soft/35 cursor-pointer">Sincronizar Caddy</button>
+          </div>
+        </div>
+
+        <form id="form-nginx-route" class="mb-4 rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4">
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Dominio</span>
+              <input id="nginx-domain" type="text" placeholder="app.midominio.com" required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="text-xs font-medium text-ira-muted">Puerto o destino</span>
+              <input id="nginx-target" type="text" placeholder="18080 o 127.0.0.1:18080" required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+            </label>
+            <div class="flex items-end">
+              <button type="submit" class="w-full rounded-lg bg-ira-purple px-3 py-2 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Añadir ruta</button>
+            </div>
+          </div>
+        </form>
+
+        <div id="nginx-routes-list" class="overflow-hidden rounded-xl border border-ira-purple-soft/15 bg-ira-panel"></div>
+
+        <div id="nginx-render-box" class="mt-4" hidden>
+          <pre id="nginx-render-pre" class="max-h-96 overflow-x-auto whitespace-pre-wrap rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4 font-mono text-xs text-ira-white"></pre>
+        </div>
+      </section>
+
+      <!-- AJUSTES -->
+      <section data-section="settings" hidden>
+        <div class="mb-4 flex items-center justify-between gap-3">
+          <h1 class="text-xl font-semibold tracking-tight text-ira-white">Ajustes del VPS</h1>
+        </div>
+
+        <div class="flex flex-col gap-4">
+          <div class="rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4">
+            <h2 class="text-sm font-semibold text-ira-white">Token Git (repos privados sin GitHub App)</h2>
+            <p class="mt-1 text-xs text-ira-muted">Personal Access Token de solo lectura para clonar repositorios privados en este VPS.</p>
+            <form id="form-git-token" class="mt-3 flex flex-col gap-2 sm:flex-row">
+              <input id="git-token-input" type="password" placeholder="ghp_..." required class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg px-3 py-2 text-sm text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none" />
+              <button type="submit" class="shrink-0 rounded-lg bg-ira-purple px-3.5 py-2 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Guardar</button>
+              <button id="btn-clear-git-token" type="button" class="shrink-0 rounded-lg px-3 py-2 text-xs font-semibold text-ira-red-soft transition hover:bg-ira-red/15 hover:text-ira-white cursor-pointer">Borrar</button>
+            </form>
+          </div>
+
+          <div class="rounded-xl border border-ira-purple-soft/15 bg-ira-panel p-4">
+            <h2 class="text-sm font-semibold text-ira-white">Conversor Docker a Podman</h2>
+            <p class="mt-1 text-xs text-ira-muted">Pega un comando <code>docker run ...</code> o el contenido de un <code>docker-compose.yml</code>.</p>
+            <form id="form-convert" class="mt-3 flex flex-col gap-3">
+              <textarea
+                id="convert-input"
+                rows="5"
+                placeholder="docker run --name web -p 8080:80 nginx:alpine"
+                required
+                class="w-full rounded-lg border border-ira-purple-soft/15 bg-ira-bg p-3 font-mono text-xs text-ira-white placeholder:text-ira-muted/55 focus:border-ira-purple focus:outline-none"
+              ></textarea>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="submit" class="rounded-lg border border-ira-purple-soft/15 bg-ira-elevated px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:border-ira-purple-soft/35 cursor-pointer">Previsualizar</button>
+                <button id="btn-convert-apply" type="button" class="rounded-lg bg-ira-purple px-3 py-1.5 text-xs font-semibold text-ira-white transition hover:bg-ira-purple-hover cursor-pointer">Convertir y desplegar</button>
+              </div>
+            </form>
+            <div id="convert-output" class="mt-3 flex flex-col gap-2" hidden></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    import { initApp } from '../lib/app';
+    initApp();
+  </script>
+</Layout>

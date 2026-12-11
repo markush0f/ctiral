@@ -23,6 +23,7 @@ import (
 	"ctiral/internal/proxy"
 	"ctiral/internal/runtime/docker"
 	"ctiral/internal/storage"
+	"ctiral/internal/ui"
 )
 
 type Server struct {
@@ -124,6 +125,7 @@ func (a *Server) Register(mux *http.ServeMux) {
 	mux.Handle("OPTIONS /api/auth/", a.withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})))
+	mux.Handle("/", ui.Handler())
 }
 
 // DynamicWebhookHandler reloads state per request so `ctiral add` and `ctiral remove` take effect without restarting `serve`.

@@ -58,7 +58,13 @@ func TestAPIParityEndpoints(t *testing.T) {
 		return w
 	}
 
-	// 1. GET /api/health works without auth.
+	// 1. GET / serves embedded UI + IRA logo, and GET /api/health works without auth.
+	if w := req("GET", "/", "", false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "iralogo.png") {
+		t.Fatalf("GET / = (%d, len=%d)", w.Code, w.Body.Len())
+	}
+	if w := req("GET", "/iralogo.png", "", false); w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("GET /iralogo.png = (%d, len=%d)", w.Code, w.Body.Len())
+	}
 	if w := req("GET", "/api/health", "", false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ok"`) {
 		t.Fatalf("GET /api/health = (%d, %q)", w.Code, w.Body.String())
 	}
