@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -41,6 +42,12 @@ type DeployStore struct {
 }
 
 func OpenDeployStore(path string) (*DeployStore, error) {
+	path = config.ResolveHistoryDBPath(path)
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err

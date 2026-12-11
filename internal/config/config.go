@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -95,7 +96,48 @@ func RandomHex(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// DataDir returns the global Ctiral server data directory (~/.config/ctiral or CTIRAL_DATA_DIR).
+// Under `go test` without CTIRAL_DATA_DIR it defaults to "." so tests using t.Chdir stay isolated.
+func DataDir() string {
+	if custom := strings.TrimSpace(os.Getenv("CTIRAL_DATA_DIR")); custom != "" {
+		return custom
+	}
+	if testing.Testing() {
+		return "."
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "."
+	}
+	return filepath.Join(base, "ctiral")
+}
+
+// ResolveStatePath resolves the default StateFile to the global DataDir/state.json.
+func ResolveStatePath(path string) string {
+	if path != StateFile {
+		return path
+	}
+	dir := DataDir()
+	if dir == "." {
+		return StateFile
+	}
+	return filepath.Join(dir, "state.json")
+}
+
+// ResolveHistoryDBPath resolves the default HistoryDBFile to the global DataDir/history.db.
+func ResolveHistoryDBPath(path string) string {
+	if path != HistoryDBFile {
+		return path
+	}
+	dir := DataDir()
+	if dir == "." {
+		return HistoryDBFile
+	}
+	return filepath.Join(dir, "history.db")
+}
+
 func LoadState(path string) (AppState, error) {
+	path = ResolveStatePath(path)
 	var st AppState
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -109,6 +151,12 @@ func LoadState(path string) (AppState, error) {
 
 // SaveState writes credentials and registered repos atomically with 0600 permissions.
 func SaveState(path string, st AppState) error {
+	path = ResolveStatePath(path)
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".ctiral-*")
 	if err != nil {
 		return err
