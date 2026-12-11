@@ -361,3 +361,61 @@ func TestHealthcheckPassAndAutoRollback(t *testing.T) {
 		t.Fatalf("unexpected ok steps: %+v", okSteps)
 	}
 }
+
+func TestResolveProjectCommitWithoutGitHubApp(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	wantSHA := strings.Repeat("a", 40)
+	var gotAuth string
+	status := http.StatusOK
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			_, _ = w.Write([]byte(wantSHA))
+		} else {
+			_, _ = w.Write([]byte("Not Found"))
+		}
+	}))
+	defer ghSrv.Close()
+
+	gh := github.Client{APIBase: ghSrv.URL, HTTP: ghSrv.Client()}
+
+	// 1. Public repo with no GitHub App and no GitToken.
+	if err := config.SaveState(config.StateFile, config.AppState{Repos: []string{"owner/pub"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, repo, branch, installID, tok, sha, err := engine.ResolveProjectCommit("owner/pub", gh)
+	if err != nil {
+		t.Fatalf("public ResolveProjectCommit() error = %v", err)
+	}
+	if repo != "owner/pub" || branch != "main" || installID != 0 || tok != "" || sha != wantSHA || gotAuth != "" {
+		t.Fatalf("unexpected public result: repo=%q branch=%q installID=%d tok=%q sha=%q auth=%q", repo, branch, installID, tok, sha, gotAuth)
+	}
+
+	// 2. Private repo with GitToken and no GitHub App.
+	if err := config.SaveState(config.StateFile, config.AppState{
+		Repos:    []string{"owner/priv"},
+		GitToken: "ghp_secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, installID, tok, sha, err = engine.ResolveProjectCommit("owner/priv", gh)
+	if err != nil {
+		t.Fatalf("PAT ResolveProjectCommit() error = %v", err)
+	}
+	if installID != 0 || tok != "ghp_secret" || sha != wantSHA || gotAuth != "Bearer ghp_secret" {
+		t.Fatalf("unexpected PAT result: installID=%d tok=%q sha=%q auth=%q", installID, tok, sha, gotAuth)
+	}
+
+	// 3. Private repo with no token returning 404 gives actionable hint.
+	status = http.StatusNotFound
+	if err := config.SaveState(config.StateFile, config.AppState{Repos: []string{"owner/priv"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, _, _, err = engine.ResolveProjectCommit("owner/priv", gh)
+	if err == nil || !strings.Contains(err.Error(), "Token Git") {
+		t.Fatalf("expected Token Git hint on 404, got %v", err)
+	}
+}

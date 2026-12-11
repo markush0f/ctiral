@@ -208,23 +208,31 @@ func ResolveProjectCommit(rawRepo string, gh github.Client) (config.AppState, st
 	if err != nil {
 		return config.AppState{}, "", "", 0, "", "", err
 	}
-	if st.AppID == 0 || st.PrivateKeyPEM == "" {
-		return config.AppState{}, "", "", 0, "", "", errors.New("configura primero tu GitHub App con `ctiral login URL_PUBLICA`")
-	}
 	if !config.ContainsRepo(st.Repos, repo) {
 		return config.AppState{}, "", "", 0, "", "", fmt.Errorf("el proyecto %s no está registrado", repo)
 	}
 	branch := config.BranchForRepo(st.Branches, repo)
-	installID, err := gh.RepoInstallationID(st.AppID, st.PrivateKeyPEM, repo)
-	if err != nil {
-		return config.AppState{}, "", "", 0, "", "", err
-	}
-	token, err := gh.InstallationToken(st.AppID, st.PrivateKeyPEM, installID)
-	if err != nil {
-		return config.AppState{}, "", "", 0, "", "", err
+	var (
+		installID int64
+		token     string
+	)
+	if st.AppID != 0 && st.PrivateKeyPEM != "" {
+		installID, err = gh.RepoInstallationID(st.AppID, st.PrivateKeyPEM, repo)
+		if err != nil {
+			return config.AppState{}, "", "", 0, "", "", err
+		}
+		token, err = gh.InstallationToken(st.AppID, st.PrivateKeyPEM, installID)
+		if err != nil {
+			return config.AppState{}, "", "", 0, "", "", err
+		}
+	} else {
+		token = st.GitToken
 	}
 	sha, err := gh.BranchCommitSHA(token, repo, branch)
 	if err != nil {
+		if token == "" && (strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "HTTP 404")) {
+			return config.AppState{}, "", "", 0, "", "", fmt.Errorf("%w (si el repo es privado, configura un Token Git en Ajustes o con `ctiral git-token`)", err)
+		}
 		return config.AppState{}, "", "", 0, "", "", err
 	}
 	return st, repo, branch, installID, token, sha, nil
