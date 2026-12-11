@@ -139,8 +139,10 @@ func TestDeployRepoCommitAndQueue(t *testing.T) {
 		{"build", "--tag", image, "--", checkedDir},
 		{"ps", "--all", "--no-trunc", "--filter", "name=^markush0f-ctiral$", "--format", "{{.ID}}"},
 		{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "markush0f-ctiral"},
-		{"rm", "--force", id},
+		{"stop", id},
+		{"rename", id, "markush0f-ctiral-prev-" + id[:12]},
 		{"run", "--detach", "--restart=unless-stopped", "--name", "markush0f-ctiral", "--label", docker.ManagedLabel, "--publish", "127.0.0.1:8081:80", "--volume", "ctiral-data:/data", "--env-file", envFilePath, "--", image},
+		{"rm", "--force", id},
 		{"images", "--filter", "reference=ctiral-markush0f-ctiral", "--format", "{{.Repository}}:{{.Tag}}"},
 		{"rmi", "localhost/ctiral-markush0f-ctiral:000000000000"},
 	}

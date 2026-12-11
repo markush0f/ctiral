@@ -255,21 +255,43 @@ func (podman Runner) CurrentImage(name string) (string, error) {
 }
 
 // Redeploy replaces an existing Ctiral-managed container (if any) and starts the new image.
+// If starting the new container fails, the previous container is renamed back and restarted.
 func (podman Runner) Redeploy(name, image string, opts DeployOptions) ([]byte, error) {
 	out, err := podman("ps", "--all", "--no-trunc", "--filter", "name=^"+name+"$", "--format", "{{.ID}}")
 	if err != nil {
 		return nil, err
 	}
+	var prevID string
 	if strings.TrimSpace(string(out)) != "" {
 		id, err := podman.InspectManaged(name)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := podman("rm", "--force", id); err != nil {
+		if _, err := podman("stop", id); err != nil {
 			return nil, err
 		}
+		if _, err := podman("rename", id, name+"-prev-"+id[:12]); err != nil {
+			_, _ = podman("start", id)
+			return nil, err
+		}
+		prevID = id
 	}
-	return podman.Deploy(name, image, opts)
+	deployOut, err := podman.Deploy(name, image, opts)
+	if err != nil {
+		if prevID != "" {
+			_, _ = podman("rm", "--force", name)
+			if _, rnErr := podman("rename", prevID, name); rnErr == nil {
+				if _, stErr := podman("start", prevID); stErr == nil {
+					return deployOut, fmt.Errorf("%w (contenedor anterior restaurado)", err)
+				}
+			}
+		}
+		return deployOut, err
+	}
+	if prevID != "" {
+		_, _ = podman("rm", "--force", prevID)
+	}
+	return deployOut, nil
 }
 
 // PruneOldImages removes older ctiral-<name>:* images after a successful redeploy, keeping keepImage.

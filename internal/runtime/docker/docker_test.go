@@ -1,8 +1,10 @@
 package docker
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -46,5 +48,41 @@ func TestWriteFallbackRegistriesConf(t *testing.T) {
 	}
 	if path, err := writeFallbackRegistriesConf("build", "", existingUserConf); err != nil || path != "" {
 		t.Fatalf("user conf: expected empty path, got %q, %v", path, err)
+	}
+}
+
+func TestRedeployRestoresPreviousOnFailure(t *testing.T) {
+	id := strings.Repeat("b", 64)
+	var calls [][]string
+	podman := Runner(func(args ...string) ([]byte, error) {
+		calls = append(calls, args)
+		switch args[0] {
+		case "ps":
+			return []byte(id + "\n"), nil
+		case "container":
+			return []byte(id + " demo true\n"), nil
+		case "run":
+			return []byte("port busy"), errors.New("exit status 125")
+		default:
+			return []byte(""), nil
+		}
+	})
+
+	_, err := podman.Redeploy("demo", "ctiral-demo:new", DeployOptions{Host: 8080, Port: 80})
+	if err == nil || !strings.Contains(err.Error(), "contenedor anterior restaurado") {
+		t.Fatalf("Redeploy() error = %v, want restored notice", err)
+	}
+	want := [][]string{
+		{"ps", "--all", "--no-trunc", "--filter", "name=^demo$", "--format", "{{.ID}}"},
+		{"container", "inspect", "--format", `{{.Id}} {{.Name}} {{index .Config.Labels "io.ctiral.managed"}}`, "--", "demo"},
+		{"stop", id},
+		{"rename", id, "demo-prev-" + id[:12]},
+		{"run", "--detach", "--restart=unless-stopped", "--name", "demo", "--label", ManagedLabel, "--publish", "127.0.0.1:8080:80", "--", "ctiral-demo:new"},
+		{"rm", "--force", "demo"},
+		{"rename", id, "demo"},
+		{"start", id},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls =\n%q\nwant:\n%q", calls, want)
 	}
 }
