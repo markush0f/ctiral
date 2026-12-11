@@ -30,8 +30,9 @@ type Server struct {
 	gh       github.Client
 	checkout git.CheckoutFunc
 	podman   docker.Runner
-	queue    *engine.DeployQueue
-	store    *storage.DeployStore
+	queue       *engine.DeployQueue
+	store       *storage.DeployStore
+	NginxRunner proxy.NginxRunner
 
 	limiter   *auth.LoginLimiter
 	revokedMu sync.Mutex
@@ -100,8 +101,22 @@ func (a *Server) Register(mux *http.ServeMux) {
 	api.HandleFunc("GET /api/deploys", a.handleAllDeploys)
 	api.HandleFunc("GET /api/deploys/{id}/steps", a.handleDeploySteps)
 	api.HandleFunc("POST /api/proxy/sync", a.handleSyncProxy)
+	api.HandleFunc("GET /api/check", a.handleCheckApps)
+	api.HandleFunc("GET /api/check/{name}", a.handleCheckApps)
+	api.HandleFunc("POST /api/pair/new", a.handleCreatePairing)
+	api.HandleFunc("PUT /api/git-token", a.handleSetGitToken)
+	api.HandleFunc("DELETE /api/git-token", a.handleClearGitToken)
+	api.HandleFunc("GET /api/nginx/routes", a.handleListNginxRoutes)
+	api.HandleFunc("POST /api/nginx/routes", a.handleAddNginxRoute)
+	api.HandleFunc("DELETE /api/nginx/routes/{domain}", a.handleRemoveNginxRoute)
+	api.HandleFunc("GET /api/nginx/render", a.handleRenderNginx)
+	api.HandleFunc("POST /api/nginx/sync", a.handleSyncNginx)
+	api.HandleFunc("POST /api/nginx/test", a.handleNginxCommand("-t"))
+	api.HandleFunc("POST /api/nginx/reload", a.handleNginxCommand("-s", "reload"))
+	api.HandleFunc("POST /api/convert", a.handleConvert)
 
 	mux.Handle("/api/", a.withCORS(a.requireAuth(api)))
+	mux.Handle("GET /api/health", a.withCORS(http.HandlerFunc(a.handleHealth)))
 	mux.Handle("POST /api/auth/login", a.withCORS(http.HandlerFunc(a.handleAuthLogin)))
 	mux.Handle("POST /api/auth/logout", a.withCORS(http.HandlerFunc(a.handleAuthLogout)))
 	mux.Handle("GET /api/auth/me", a.withCORS(http.HandlerFunc(a.handleAuthMe)))
